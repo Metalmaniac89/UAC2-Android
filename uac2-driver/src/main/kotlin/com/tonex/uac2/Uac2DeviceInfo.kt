@@ -13,7 +13,10 @@ data class Uac2DeviceInfo(
     val isTonexPlug: Boolean,
     val hasUac2Interface: Boolean,
     val hasAudioInterface: Boolean,
-    val interfaceCount: Int,
+    /** Number of distinct USB interface numbers (bInterfaceNumber). */
+    val uniqueInterfaceCount: Int,
+    /** Total number of (interface, altSetting) descriptors reported by Android UsbDevice. */
+    val altInterfaceCount: Int,
     val hasPermission: Boolean,
 ) {
     val vidPid: String
@@ -35,8 +38,10 @@ data class Uac2DeviceInfo(
         fun fromUsbDevice(device: UsbDevice, hasPermission: Boolean): Uac2DeviceInfo {
             var hasAudio = device.deviceClass == Uac2Constants.USB_CLASS_AUDIO
             var hasUac2 = false
+            val uniqueIds = HashSet<Int>(device.interfaceCount)
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
+                uniqueIds.add(iface.id)
                 if (iface.interfaceClass == Uac2Constants.USB_CLASS_AUDIO) {
                     hasAudio = true
                     if (iface.interfaceProtocol == Uac2Constants.USB_PROTOCOL_UAC2) {
@@ -58,7 +63,8 @@ data class Uac2DeviceInfo(
                 isTonexPlug = isTonex,
                 hasUac2Interface = hasUac2,
                 hasAudioInterface = hasAudio,
-                interfaceCount = device.interfaceCount,
+                uniqueInterfaceCount = uniqueIds.size,
+                altInterfaceCount = device.interfaceCount,
                 hasPermission = hasPermission,
             )
         }

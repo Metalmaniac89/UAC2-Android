@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <iomanip>
 #include <set>
 #include <sstream>
 
@@ -39,6 +38,8 @@ std::string hexU32(uint32_t v) {
     return buf;
 }
 
+// Produces pure 7-bit ASCII JSON string content (all control bytes and bytes >= 0x80
+// are escaped as \u00XX), ensuring both valid JSON and Modified UTF-8 safety for JNI NewStringUTF.
 std::string escapeJson(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);
@@ -52,7 +53,7 @@ std::string escapeJson(const std::string& input) {
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
             default:
-                if (c < 0x20u) {
+                if (c < 0x20u || c >= 0x7Fu) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
                     out += buf;
@@ -79,21 +80,32 @@ std::string bytesToHex(const std::vector<uint8_t>& bytes) {
 const Uac2AudioControl* findAudioControlForStreaming(
     const Uac2ParsedConfig& cfg,
     uint8_t streamingIface) {
-    // Prefer an IAD that groups streamingIface with a UAC2 Audio Control interface.
+    // Prefer a UAC2 IAD that groups streamingIface with a UAC2 Audio Control interface.
     for (const auto& iad : cfg.iads) {
         if (iad.functionClass == kUsbClassAudio &&
+            iad.functionProtocol == kUsbProtocolUac2 &&
             streamingIface >= iad.firstInterface &&
             streamingIface < static_cast<uint16_t>(iad.firstInterface) + iad.interfaceCount) {
             for (const auto& ac : cfg.audioControls) {
-                if (ac.interfaceNumber >= iad.firstInterface &&
+                if (ac.protocol == kUsbProtocolUac2 &&
+                    ac.hasHeader &&
+                    ac.interfaceNumber >= iad.firstInterface &&
                     ac.interfaceNumber < static_cast<uint16_t>(iad.firstInterface) + iad.interfaceCount) {
                     return &ac;
                 }
             }
         }
     }
-    if (!cfg.audioControls.empty()) {
-        return &cfg.audioControls.front();
+    // Fallback: any UAC2 Audio Control interface with a valid AC Header.
+    for (const auto& ac : cfg.audioControls) {
+        if (ac.protocol == kUsbProtocolUac2 && ac.hasHeader) {
+            return &ac;
+        }
+    }
+    for (const auto& ac : cfg.audioControls) {
+        if (ac.protocol == kUsbProtocolUac2) {
+            return &ac;
+        }
     }
     return nullptr;
 }
@@ -152,12 +164,22 @@ const Uac2ClockSource* resolveClockSource(
     return nullptr;
 }
 
+bool isInputTerminalId(const Uac2AudioControl& ac, uint8_t id) {
+    if (id == 0) return false;
+    for (const auto& it : ac.inputTerminals) {
+        if (it.terminalId == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void resolveCapturePaths(Uac2ParsedConfig& cfg) {
     for (const auto& asAlt : cfg.audioStreamingAlts) {
         if (asAlt.protocol != kUsbProtocolUac2) {
             continue;
         }
-        if (asAlt.altSetting == 0 || asAlt.endpoints.empty()) {
+        if (asAlt.endpoints.empty()) {
             continue;
         }
 
@@ -169,6 +191,14 @@ void resolveCapturePaths(Uac2ParsedConfig& cfg) {
             }
         }
         if (!isoInDataEp) {
+            continue;
+        }
+
+        const Uac2AudioControl* ac = findAudioControlForStreaming(cfg, asAlt.interfaceNumber);
+        // Cross-check terminal direction: a capture stream links to an AC Output Terminal.
+        // If bTerminalLink matches an AC Input Terminal, this interface is a playback stream
+        // whose IN endpoint is feedback (even if a buggy device marked its usage as Data).
+        if (ac && asAlt.hasAsGeneral && isInputTerminalId(*ac, asAlt.terminalLink)) {
             continue;
         }
 
@@ -194,7 +224,6 @@ void resolveCapturePaths(Uac2ParsedConfig& cfg) {
             path.warnings.push_back("Capture alt-setting is not PCM (" + hexU32(asAlt.formats) + ")");
         }
 
-        const Uac2AudioControl* ac = findAudioControlForStreaming(cfg, asAlt.interfaceNumber);
         if (!ac) {
             path.warnings.push_back("No UAC2 Audio Control interface found for capture path");
             cfg.capturePaths.push_back(std::move(path));
@@ -265,6 +294,7 @@ void resolveCapturePaths(Uac2ParsedConfig& cfg) {
         if (const auto* cs = resolveClockSource(*ac, clockEntityId, path.warnings)) {
             path.resolvedClockSourceId = cs->clockId;
             path.clockSourceProgrammable = cs->isFrequencyProgrammable();
+            path.clockSourceHasValidityControl = cs->hasValidityControl();
         } else if (clockEntityId != 0) {
             path.warnings.push_back(
                 "Could not resolve clock entity " + std::to_string(clockEntityId) + " to a Clock Source");
@@ -272,6 +302,26 @@ void resolveCapturePaths(Uac2ParsedConfig& cfg) {
 
         cfg.capturePaths.push_back(std::move(path));
     }
+}
+
+void writeEndpointJson(std::ostringstream& os, const Uac2Endpoint& ep) {
+    os << "{\"address\":\"" << hexU8(ep.address) << "\""
+       << ",\"direction\":\"" << (ep.isIn() ? "IN" : "OUT") << "\""
+       << ",\"attributes\":\"" << hexU8(ep.attributes) << "\""
+       << ",\"syncType\":\"" << formatSyncType(ep.syncType()) << "\""
+       << ",\"usageType\":\"" << formatUsageType(ep.usageType()) << "\""
+       << ",\"maxPacketSize\":" << ep.maxPacketSize
+       << ",\"transactionsPerMicroframe\":" << static_cast<int>(ep.transactionsPerMicroframe)
+       << ",\"interval\":" << static_cast<int>(ep.interval);
+    if (ep.hasCsGeneral) {
+        os << ",\"csGeneral\":{"
+           << "\"attributes\":\"" << hexU8(ep.csAttributes) << "\""
+           << ",\"controls\":\"" << hexU8(ep.csControls) << "\""
+           << ",\"lockDelayUnits\":" << static_cast<int>(ep.csLockDelayUnits)
+           << ",\"lockDelay\":" << ep.csLockDelay
+           << "}";
+    }
+    os << "}";
 }
 
 } // namespace
@@ -282,6 +332,16 @@ std::string formatSyncType(uint8_t syncType) {
         case 1: return "Asynchronous";
         case 2: return "Adaptive";
         case 3: return "Synchronous";
+        default: return "Unknown";
+    }
+}
+
+std::string formatUsageType(uint8_t usageType) {
+    switch (usageType & 0x03u) {
+        case 0: return "Data";
+        case 1: return "Feedback";
+        case 2: return "ImplicitFeedback";
+        case 3: return "Reserved";
         default: return "Unknown";
     }
 }
@@ -568,8 +628,15 @@ Uac2ParsedConfig parseRawConfigurationDescriptor(const uint8_t* data, size_t len
             ep.attributes = desc[3];
             ep.rawMaxPacketSize = readU16Le(desc + 4);
             ep.maxPacketSize = ep.rawMaxPacketSize & 0x07FFu;
-            ep.transactionsPerMicroframe =
-                static_cast<uint8_t>(1u + ((ep.rawMaxPacketSize >> 11) & 0x03u));
+            const uint8_t addlTx = static_cast<uint8_t>((ep.rawMaxPacketSize >> 11) & 0x03u);
+            if (addlTx == 3u) {
+                cfg.warnings.push_back(
+                    "Endpoint " + hexU8(ep.address) +
+                    " has reserved wMaxPacketSize additional-transactions field (3); clamping to 1");
+                ep.transactionsPerMicroframe = 1u;
+            } else {
+                ep.transactionsPerMicroframe = static_cast<uint8_t>(1u + addlTx);
+            }
             ep.interval = desc[6];
 
             if (section == CurrentSection::AudioControl && !cfg.audioControls.empty()) {
@@ -611,13 +678,18 @@ Uac2ParsedConfig parseRawDeviceAndConfigDescriptors(
         return empty;
     }
 
-    // If caller already passed a Configuration descriptor directly, parse it.
+    // If caller already passed a Configuration descriptor directly, validate & parse it.
     if (data[1] == kUsbDtConfig) {
-        size_t totalLen = std::min<size_t>(len, readU16Le(data + 2));
-        if (outExtractedConfig) {
-            outExtractedConfig->assign(data, data + totalLen);
+        if (data[0] < 9) {
+            empty.warnings.push_back("Configuration descriptor header bLength < 9");
+            return empty;
         }
-        return parseRawConfigurationDescriptor(data, len);
+        const uint16_t wTotalLength = readU16Le(data + 2);
+        const size_t cfgSliceLen = (wTotalLength >= 9 && wTotalLength <= len) ? wTotalLength : len;
+        if (outExtractedConfig) {
+            outExtractedConfig->assign(data, data + cfgSliceLen);
+        }
+        return parseRawConfigurationDescriptor(data, cfgSliceLen);
     }
 
     // Walk concatenated Device + Configuration descriptors (Android getRawDescriptors layout).
@@ -750,6 +822,14 @@ std::string toJson(const Uac2ProbeResult& r) {
             }
             os << "]}";
         }
+        os << "],\"clockMultipliers\":[";
+        for (size_t j = 0; j < ac.clockMultipliers.size(); ++j) {
+            const auto& mul = ac.clockMultipliers[j];
+            if (j > 0) os << ",";
+            os << "{\"clockId\":" << static_cast<int>(mul.clockId)
+               << ",\"clockSourceId\":" << static_cast<int>(mul.clockSourceId)
+               << ",\"controls\":\"" << hexU8(mul.controls) << "\"}";
+        }
         os << "],\"inputTerminals\":[";
         for (size_t j = 0; j < ac.inputTerminals.size(); ++j) {
             const auto& it = ac.inputTerminals[j];
@@ -783,6 +863,11 @@ std::string toJson(const Uac2ProbeResult& r) {
             }
             os << "]}";
         }
+        os << "],\"endpoints\":[";
+        for (size_t j = 0; j < ac.endpoints.size(); ++j) {
+            if (j > 0) os << ",";
+            writeEndpointJson(os, ac.endpoints[j]);
+        }
         os << "]}";
     }
     os << "],";
@@ -802,15 +887,8 @@ std::string toJson(const Uac2ProbeResult& r) {
            << ",\"bitResolution\":" << static_cast<int>(asAlt.bitResolution)
            << ",\"endpoints\":[";
         for (size_t j = 0; j < asAlt.endpoints.size(); ++j) {
-            const auto& ep = asAlt.endpoints[j];
             if (j > 0) os << ",";
-            os << "{\"address\":\"" << hexU8(ep.address) << "\""
-               << ",\"direction\":\"" << (ep.isIn() ? "IN" : "OUT") << "\""
-               << ",\"attributes\":\"" << hexU8(ep.attributes) << "\""
-               << ",\"syncType\":\"" << formatSyncType(ep.syncType()) << "\""
-               << ",\"maxPacketSize\":" << ep.maxPacketSize
-               << ",\"transactionsPerMicroframe\":" << static_cast<int>(ep.transactionsPerMicroframe)
-               << ",\"interval\":" << static_cast<int>(ep.interval) << "}";
+            writeEndpointJson(os, asAlt.endpoints[j]);
         }
         os << "]}";
     }
@@ -838,6 +916,7 @@ std::string toJson(const Uac2ProbeResult& r) {
            << ",\"clockEntityId\":" << static_cast<int>(cp.clockEntityId)
            << ",\"resolvedClockSourceId\":" << static_cast<int>(cp.resolvedClockSourceId)
            << ",\"clockSourceProgrammable\":" << (cp.clockSourceProgrammable ? "true" : "false")
+           << ",\"clockSourceHasValidityControl\":" << (cp.clockSourceHasValidityControl ? "true" : "false")
            << ",\"warnings\":[";
         for (size_t w = 0; w < cp.warnings.size(); ++w) {
             if (w > 0) os << ",";

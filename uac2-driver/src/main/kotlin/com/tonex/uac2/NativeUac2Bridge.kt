@@ -5,6 +5,9 @@ import androidx.annotation.Keep
 @Keep
 object NativeUac2Bridge {
     init {
+        // Load libusb1.0.so explicitly before libuac2_driver.so for reliable DT_NEEDED
+        // resolution across all Android versions and LGPL-2.1 §6(b) dynamic-relinking support.
+        System.loadLibrary("usb1.0")
         System.loadLibrary("uac2_driver")
     }
 

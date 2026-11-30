@@ -21,13 +21,16 @@ target_compile_options(uac2_core PRIVATE
     -Wall
     -Wextra
     -Wpedantic
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
 )
 
 if(ANDROID)
-    # Vendored libusb v1.0.30 (LGPL-2.1) built statically for Android NDK
+    # Vendored libusb v1.0.30 (LGPL-2.1) built as a SHARED library (libusb1.0.so)
+    # to satisfy LGPL-2.1 §6(b) dynamic-relinking compliance for downstream apps.
     set(LIBUSB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libusb")
 
-    add_library(libusb_static STATIC
+    add_library(usb1.0 SHARED
         ${LIBUSB_DIR}/libusb/core.c
         ${LIBUSB_DIR}/libusb/descriptor.c
         ${LIBUSB_DIR}/libusb/hotplug.c
@@ -40,7 +43,7 @@ if(ANDROID)
         ${LIBUSB_DIR}/libusb/os/linux_netlink.c
     )
 
-    target_include_directories(libusb_static
+    target_include_directories(usb1.0
         PRIVATE
             ${LIBUSB_DIR}/android
             ${LIBUSB_DIR}/libusb/os
@@ -48,13 +51,26 @@ if(ANDROID)
             ${LIBUSB_DIR}/libusb
     )
 
-    target_compile_options(libusb_static PRIVATE
+    # Modern Android Bionic (API 21+, minSdk=26) provides eventfd, timerfd, and
+    # CLOCK_MONOTONIC condvars; enable them without modifying upstream android/config.h.
+    target_compile_definitions(usb1.0 PRIVATE
+        HAVE_EVENTFD=1
+        HAVE_TIMERFD=1
+        HAVE_PTHREAD_CONDATTR_SETCLOCK=1
+    )
+
+    target_compile_options(usb1.0 PRIVATE
         -fvisibility=hidden
         -pthread
     )
 
+    # Ensure 16 KB ELF page alignment for Android 15+ devices
+    target_link_options(usb1.0 PRIVATE
+        "-Wl,-z,max-page-size=16384"
+    )
+
     find_library(ANDROID_LOG_LIB log REQUIRED)
-    target_link_libraries(libusb_static PUBLIC ${ANDROID_LOG_LIB})
+    target_link_libraries(usb1.0 PUBLIC ${ANDROID_LOG_LIB})
 
     add_library(uac2_driver SHARED
         usb_context.cpp
@@ -69,16 +85,19 @@ if(ANDROID)
         -Wextra
         -Wpedantic
         -fvisibility=hidden
+        -fvisibility-inlines-hidden
     )
 
-    # Ensure 16 KB ELF page alignment for Android 15+ devices
+    # Hide all symbols from static archives (uac2_core, c++_static) so only JNIEXPORT
+    # functions are dynamically exported, and enforce 16 KB ELF page alignment.
     target_link_options(uac2_driver PRIVATE
+        "-Wl,--exclude-libs,ALL"
         "-Wl,-z,max-page-size=16384"
     )
 
     target_link_libraries(uac2_driver PRIVATE
         uac2_core
-        libusb_static
+        usb1.0
         ${ANDROID_LOG_LIB}
     )
 endif()

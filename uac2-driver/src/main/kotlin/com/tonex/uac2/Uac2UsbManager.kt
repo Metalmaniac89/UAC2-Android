@@ -24,11 +24,13 @@ class Uac2UsbManager(context: Context) : Closeable {
     interface Listener {
         fun onDeviceAttached(device: Uac2DeviceInfo) {}
         fun onDeviceDetached(device: UsbDevice) {}
-        fun onPermissionResult(device: Uac2DeviceInfo, granted: Boolean) {}
+        fun onPermissionResult(device: Uac2DeviceInfo?, granted: Boolean) {}
     }
 
     private val appContext = context.applicationContext
-    private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val usbManager: UsbManager = requireNotNull(
+        appContext.getSystemService(UsbManager::class.java)
+    ) { "Android UsbManager system service is unavailable on this device" }
     private val permissionAction = "${appContext.packageName}.action.UAC2_USB_PERMISSION"
 
     @Volatile
@@ -46,14 +48,22 @@ class Uac2UsbManager(context: Context) : Closeable {
             )
             when (intent.action) {
                 permissionAction -> {
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    Log.i(TAG, "USB permission result: granted=$granted device=${device?.deviceName}")
-                    if (device != null) {
-                        listener?.onPermissionResult(
-                            Uac2DeviceInfo.fromUsbDevice(device, granted && usbManager.hasPermission(device)),
-                            granted,
-                        )
+                    val extraGranted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    if (device == null) {
+                        Log.w(TAG, "USB permission broadcast missing EXTRA_DEVICE")
+                        listener?.onPermissionResult(null, false)
+                        return
                     }
+                    // Verify directly with UsbManager so a forged broadcast cannot spoof permission.
+                    val actuallyGranted = extraGranted && usbManager.hasPermission(device)
+                    Log.i(
+                        TAG,
+                        "USB permission result: extraGranted=$extraGranted verified=$actuallyGranted device=${device.deviceName}"
+                    )
+                    listener?.onPermissionResult(
+                        Uac2DeviceInfo.fromUsbDevice(device, actuallyGranted),
+                        actuallyGranted,
+                    )
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     Log.i(TAG, "USB device attached: ${device?.deviceName}")
@@ -82,8 +92,9 @@ class Uac2UsbManager(context: Context) : Closeable {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        // RECEIVER_EXPORTED is required so system USB permission / attach / detach broadcasts
-        // from system_server & SystemUI are delivered reliably across Android 13–15 (including One UI).
+        // RECEIVER_EXPORTED ensures system USB attach/detach/permission broadcasts from
+        // system_server & SystemUI are delivered reliably across Android 13–15 (including One UI);
+        // permission grants are always re-verified via usbManager.hasPermission(device).
         ContextCompat.registerReceiver(
             appContext,
             receiver,

@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <libusb.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -26,6 +28,7 @@ namespace {
 constexpr unsigned int kControlTimeoutMs = 1000;
 constexpr uint8_t kUac2ReqCur = 0x01;
 constexpr uint8_t kUac2ReqRange = 0x02;
+constexpr size_t kMaxClockRangeBufBytes = 4096;
 
 uint16_t readU16Le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -36,6 +39,13 @@ uint32_t readU32Le(const uint8_t* p) {
            (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) |
            (static_cast<uint32_t>(p[3]) << 24);
+}
+
+std::string formatTransferRc(int rc) {
+    if (rc < 0) {
+        return libusb_error_name(rc);
+    }
+    return "SHORT_READ(" + std::to_string(rc) + ")";
 }
 
 std::string speedToString(int speed) {
@@ -62,11 +72,16 @@ std::string readUsbStringSafe(libusb_device_handle* handle, uint8_t index) {
     return std::string(reinterpret_cast<const char*>(buf), static_cast<size_t>(rc));
 }
 
+// Fetches the complete active raw configuration descriptor via standard GET_DESCRIPTOR.
+// Returns true ONLY when the full wTotalLength bytes were transferred. If a partial read
+// (>= 9 bytes) occurred, stores it in outTruncatedFallback so callers can still fall back
+// to Android's kernel-cached UsbDeviceConnection.rawDescriptors first.
 bool fetchRawConfigViaControlTransfer(
     libusb_device_handle* handle,
     uint8_t numConfigurations,
     uint8_t activeConfigValue,
-    std::vector<uint8_t>& outBytes) {
+    std::vector<uint8_t>& outCompleteBytes,
+    std::vector<uint8_t>& outTruncatedFallback) {
     const uint8_t maxConfigs = std::max<uint8_t>(1, numConfigurations);
     for (uint8_t cfgIdx = 0; cfgIdx < maxConfigs; ++cfgIdx) {
         uint8_t header[9] = {};
@@ -101,10 +116,13 @@ bool fetchRawConfigViaControlTransfer(
             fullBuf.data(),
             totalLength,
             kControlTimeoutMs);
-        if (fullRc >= 9) {
-            fullBuf.resize(static_cast<size_t>(fullRc));
-            outBytes = std::move(fullBuf);
+        if (fullRc == static_cast<int>(totalLength)) {
+            outCompleteBytes = std::move(fullBuf);
             return true;
+        }
+        if (fullRc >= 9 && outTruncatedFallback.empty()) {
+            fullBuf.resize(static_cast<size_t>(fullRc));
+            outTruncatedFallback = std::move(fullBuf);
         }
     }
     return false;
@@ -114,6 +132,7 @@ void queryClockSource(
     libusb_device_handle* handle,
     uint8_t acInterface,
     uint8_t clockSourceId,
+    bool hasValidityControl,
     bool allowTemporaryDetach,
     Uac2ClockQueryResult& out) {
     out.attempted = true;
@@ -124,21 +143,24 @@ void queryClockSource(
     bool detached = false;
     bool claimed = false;
 
-    if (allowTemporaryDetach) {
-        if (kernelActive == 1) {
-            const int drc = libusb_detach_kernel_driver(handle, acInterface);
-            if (drc == LIBUSB_SUCCESS) {
-                detached = true;
-                out.temporaryDetachUsed = true;
-            } else {
-                out.status = std::string("DETACH_FAILED: ") + libusb_error_name(drc);
-                return;
-            }
+    if (allowTemporaryDetach && kernelActive == 1) {
+        const int drc = libusb_detach_kernel_driver(handle, acInterface);
+        if (drc == LIBUSB_SUCCESS) {
+            detached = true;
+            out.temporaryDetachUsed = true;
+        } else {
+            out.status = std::string("DETACH_FAILED: ") + libusb_error_name(drc);
+            return;
         }
+    }
+
+    // Explicitly claim & release the AC interface whenever we own it (detached or no kernel driver bound)
+    // to avoid relying on Linux usbfs implicit interface claiming.
+    if (detached || kernelActive == 0) {
         const int crc = libusb_claim_interface(handle, acInterface);
         if (crc == LIBUSB_SUCCESS) {
             claimed = true;
-        } else {
+        } else if (allowTemporaryDetach) {
             out.status = std::string("CLAIM_FAILED: ") + libusb_error_name(crc);
             if (detached) {
                 libusb_attach_kernel_driver(handle, acInterface);
@@ -166,40 +188,63 @@ void queryClockSource(
         out.currentSampleRateHz = readU32Le(curBuf);
     }
 
-    // 2. GET_CUR CS_CLOCK_VALID_CONTROL
-    uint8_t validBuf[1] = {};
-    const int validRc = libusb_control_transfer(
-        handle,
-        LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
-        kUac2ReqCur,
-        static_cast<uint16_t>(kUac2CsClockValidControl << 8),
-        wIndex,
-        validBuf,
-        sizeof(validBuf),
-        kControlTimeoutMs);
-    if (validRc == 1) {
-        out.hasClockValid = true;
-        out.clockValid = (validBuf[0] != 0);
+    // 2. GET_CUR CS_CLOCK_VALID_CONTROL (only if advertised in Clock Source bmControls)
+    if (hasValidityControl) {
+        uint8_t validBuf[1] = {};
+        const int validRc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>(kUac2CsClockValidControl << 8),
+            wIndex,
+            validBuf,
+            sizeof(validBuf),
+            kControlTimeoutMs);
+        if (validRc == 1) {
+            out.hasClockValid = true;
+            out.clockValid = (validBuf[0] != 0);
+        }
     }
 
-    // 3. GET_RANGE CS_SAM_FREQ_CONTROL
-    uint8_t rangeBuf[256] = {};
-    const int rangeRc = libusb_control_transfer(
+    // 3. GET_RANGE CS_SAM_FREQ_CONTROL (with dynamic resize if > 21 subranges)
+    std::vector<uint8_t> rangeBuf(256, 0);
+    int rangeRc = libusb_control_transfer(
         handle,
         LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
         kUac2ReqRange,
         static_cast<uint16_t>(kUac2CsSamFreqControl << 8),
         wIndex,
-        rangeBuf,
-        sizeof(rangeBuf),
+        rangeBuf.data(),
+        static_cast<uint16_t>(rangeBuf.size()),
         kControlTimeoutMs);
+
     if (rangeRc >= 2) {
-        const uint16_t numSubRanges = readU16Le(rangeBuf);
+        const uint16_t numSubRanges = readU16Le(rangeBuf.data());
+        const size_t neededBytes = 2u + static_cast<size_t>(numSubRanges) * 12u;
+        if (static_cast<size_t>(rangeRc) == rangeBuf.size() && neededBytes > rangeBuf.size()) {
+            const size_t resized = std::min(neededBytes, kMaxClockRangeBufBytes);
+            std::vector<uint8_t> largerBuf(resized, 0);
+            const int retryRc = libusb_control_transfer(
+                handle,
+                LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+                kUac2ReqRange,
+                static_cast<uint16_t>(kUac2CsSamFreqControl << 8),
+                wIndex,
+                largerBuf.data(),
+                static_cast<uint16_t>(largerBuf.size()),
+                kControlTimeoutMs);
+            if (retryRc >= 2) {
+                rangeBuf = std::move(largerBuf);
+                rangeRc = retryRc;
+            }
+        }
+
+        const uint16_t finalSubRanges = readU16Le(rangeBuf.data());
         const size_t maxEntries = static_cast<size_t>((rangeRc - 2) / 12);
-        const size_t count = std::min<size_t>(numSubRanges, maxEntries);
+        const size_t count = std::min<size_t>(finalSubRanges, maxEntries);
         out.supportedRanges.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-            const uint8_t* entry = rangeBuf + 2 + i * 12;
+            const uint8_t* entry = rangeBuf.data() + 2 + i * 12;
             Uac2ClockRangeEntry e;
             e.minHz = readU32Le(entry);
             e.maxHz = readU32Le(entry + 4);
@@ -211,9 +256,12 @@ void queryClockSource(
     if (claimed) {
         libusb_release_interface(handle, acInterface);
     }
+
+    std::string reattachNote;
     if (detached) {
         const int arc = libusb_attach_kernel_driver(handle, acInterface);
         if (arc != LIBUSB_SUCCESS) {
+            reattachNote = std::string(" (re-attach warning: ") + libusb_error_name(arc) + ")";
             UAC2_LOGW("Best-effort re-attach kernel driver on iface %u returned %s",
                       static_cast<unsigned>(acInterface),
                       libusb_error_name(arc));
@@ -221,13 +269,13 @@ void queryClockSource(
     }
 
     if (out.hasCurrentSampleRate || !out.supportedRanges.empty() || out.hasClockValid) {
-        out.status = "OK";
+        out.status = "OK" + reattachNote;
     } else if (curRc == LIBUSB_ERROR_BUSY || (!allowTemporaryDetach && kernelActive == 1)) {
-        out.status = std::string("KERNEL_DRIVER_ACTIVE (") + libusb_error_name(curRc) +
+        out.status = std::string("KERNEL_DRIVER_ACTIVE (") + formatTransferRc(curRc) +
                      "; enable temporary detach or use M1 capture)";
     } else {
-        out.status = std::string("CONTROL_TRANSFER_FAILED (cur=") + libusb_error_name(curRc) +
-                     ", range=" + libusb_error_name(rangeRc) + ")";
+        out.status = std::string("CONTROL_TRANSFER_FAILED (cur=") + formatTransferRc(curRc) +
+                     ", range=" + formatTransferRc(rangeRc) + ")" + reattachNote;
     }
 }
 
@@ -297,9 +345,15 @@ Uac2ProbeResult probeWrappedDevice(
         activeCfg = nullptr;
     }
 
-    // Prefer reading the raw configuration descriptor from the device via standard GET_DESCRIPTOR
-    // (does not require claiming any interface); fall back to Android UsbDeviceConnection.rawDescriptors.
-    if (fetchRawConfigViaControlTransfer(handle, devDesc.bNumConfigurations, activeConfigValue, result.rawConfigBytes)) {
+    // Prefer a complete raw configuration descriptor from GET_DESCRIPTOR(CONFIG);
+    // fall back to Android UsbDeviceConnection.rawDescriptors before accepting any truncated read.
+    std::vector<uint8_t> truncatedControlFallback;
+    if (fetchRawConfigViaControlTransfer(
+            handle,
+            devDesc.bNumConfigurations,
+            activeConfigValue,
+            result.rawConfigBytes,
+            truncatedControlFallback)) {
         result.descriptorSource = "libusb_control_transfer";
         result.config = parseRawConfigurationDescriptor(result.rawConfigBytes.data(), result.rawConfigBytes.size());
     } else if (fallbackRawDescriptors && fallbackRawLen > 0) {
@@ -309,20 +363,42 @@ Uac2ProbeResult probeWrappedDevice(
             fallbackRawLen,
             activeConfigValue,
             &result.rawConfigBytes);
+    } else if (!truncatedControlFallback.empty()) {
+        result.descriptorSource = "libusb_control_transfer_truncated";
+        result.rawConfigBytes = std::move(truncatedControlFallback);
+        result.config = parseRawConfigurationDescriptor(result.rawConfigBytes.data(), result.rawConfigBytes.size());
     } else {
         result.errorMessage = "Failed to obtain raw USB configuration descriptor";
         UAC2_LOGE("probeWrappedDevice: %s", result.errorMessage.c_str());
         return result;
     }
 
-    // Annotate kernel driver status per interface (read-only ioctl USBDEVFS_GETDRIVER).
+    if (expectedVid > 0 && expectedPid > 0 &&
+        (result.vendorId != static_cast<uint16_t>(expectedVid) ||
+         result.productId != static_cast<uint16_t>(expectedPid))) {
+        char warnBuf[128];
+        std::snprintf(
+            warnBuf,
+            sizeof(warnBuf),
+            "Wrapped FD VID:PID %04x:%04x does not match expected %04x:%04x",
+            result.vendorId,
+            result.productId,
+            expectedVid & 0xFFFF,
+            expectedPid & 0xFFFF);
+        result.config.warnings.push_back(warnBuf);
+        UAC2_LOGW("%s", warnBuf);
+    }
+
+    // Annotate kernel driver status per unique interface number (deduplicated ioctl USBDEVFS_GETDRIVER).
+    std::unordered_map<uint8_t, int> kernelDriverCache;
     for (auto& iface : result.config.interfaces) {
-        const int active = libusb_kernel_driver_active(handle, iface.interfaceNumber);
-        if (active == 0 || active == 1) {
-            iface.kernelDriverActive = active;
-        } else {
-            iface.kernelDriverActive = -1;
+        auto it = kernelDriverCache.find(iface.interfaceNumber);
+        if (it == kernelDriverCache.end()) {
+            const int active = libusb_kernel_driver_active(handle, iface.interfaceNumber);
+            const int normalized = (active == 0 || active == 1) ? active : -1;
+            it = kernelDriverCache.emplace(iface.interfaceNumber, normalized).first;
         }
+        iface.kernelDriverActive = it->second;
     }
 
     // Optionally probe the primary capture path's Clock Source.
@@ -333,6 +409,7 @@ Uac2ProbeResult probeWrappedDevice(
                 handle,
                 primary.audioControlInterface,
                 primary.resolvedClockSourceId,
+                primary.clockSourceHasValidityControl,
                 allowTemporaryDetachForClockQuery,
                 result.clockQuery);
         }

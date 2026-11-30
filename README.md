@@ -9,7 +9,7 @@ Primary target: **IK Multimedia TONEX Plug (`1963:00d5`)** on Qualcomm Snapdrago
 ## Project Structure
 
 - **`:uac2-driver`** — Standalone Android library (`com.tonex.uac2`) containing:
-  - `src/main/cpp/third_party/libusb/` — Vendored `libusb` v1.0.30 (LGPL-2.1), compiled statically for `arm64-v8a` and `armeabi-v7a` with 16 KB ELF page alignment.
+  - `src/main/cpp/third_party/libusb/` — Vendored `libusb` v1.0.30 (LGPL-2.1), built as a shared library (`libusb1.0.so`) with `eventfd`, `timerfd`, and `CLOCK_MONOTONIC` condvars enabled for `arm64-v8a` and `armeabi-v7a` (16 KB ELF page aligned, LGPL-2.1 §6(b) compliant).
   - `src/main/cpp/uac2_descriptors.{h,cpp}` — Pure C++17 UAC2 descriptor parser, capture-path resolver, and JSON serializer.
   - `src/main/cpp/usb_context.{h,cpp}` — RAII `libusb_init_context(LIBUSB_OPTION_NO_DEVICE_DISCOVERY)` + `libusb_wrap_sys_device()` wrapper (preserves Android FD ownership).
   - `src/main/cpp/uac2_probe.{h,cpp}` & `jni_bridge.cpp` — Non-destructive UAC2 descriptor probe, per-interface kernel driver inspection, and optional Clock Source query (`GET_CUR`/`GET_RANGE`).

@@ -202,6 +202,7 @@ struct Uac2CapturePath {
     uint8_t clockEntityId = 0;
     uint8_t resolvedClockSourceId = 0;
     bool clockSourceProgrammable = false;
+    bool clockSourceHasValidityControl = false;
 
     std::vector<std::string> warnings;
 };
@@ -274,6 +275,7 @@ Uac2ParsedConfig parseRawDeviceAndConfigDescriptors(
     std::vector<uint8_t>* outExtractedConfig = nullptr);
 
 std::string formatSyncType(uint8_t syncType);
+std::string formatUsageType(uint8_t usageType);
 std::string formatTerminalType(uint16_t terminalType);
 std::string toJson(const Uac2ProbeResult& result);
 

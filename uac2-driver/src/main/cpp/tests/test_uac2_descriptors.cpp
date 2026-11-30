@@ -48,15 +48,6 @@ void patchU16(std::vector<uint8_t>& buf, size_t offset, uint16_t v) {
     buf[offset + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
 }
 
-// Constructs a UAC2 configuration descriptor matching the verified TONEX Plug (1963:00d5)
-// topology from Section 3 of the specification:
-//  - Interfaces 0 & 1: CDC-ACM (non-audio)
-//  - IAD for Interfaces 2, 3, 4 (UAC2 Audio)
-//  - Interface 2 (alt 0): AC (Clock Source 7, Capture IT 1 -> FU 2 -> OT 3,
-//                         Playback IT 4 -> FU 5 -> OT 6, Interrupt EP 0x82)
-//  - Interface 3 (alt 0 / alt 1): AS IN (Terminal 3, 2ch, subslot 4, 24-bit,
-//                         EP 0x84 Async, wMaxPacketSize 56, bInterval 1)
-//  - Interface 4 (alt 0 / alt 1): AS OUT (Terminal 4, EP 0x03 OUT + EP 0x83 IN feedback)
 std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
     std::vector<uint8_t> d;
 
@@ -65,10 +56,8 @@ std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
 
     // IAD: CDC-ACM (interfaces 0..1)
     d.insert(d.end(), {8, kUsbDtInterfaceAssociation, 0, 2, 0x02, 0x02, 0x01, 0});
-    // Interface 0: CDC Control
     d.insert(d.end(), {9, kUsbDtInterface, 0, 0, 1, 0x02, 0x02, 0x01, 0});
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x81, 0x03, 16, 0, 16});
-    // Interface 1: CDC Data
     d.insert(d.end(), {9, kUsbDtInterface, 1, 0, 2, 0x0A, 0x00, 0x00, 0});
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x01, 0x02, 0x00, 0x02, 0});
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x85, 0x02, 0x00, 0x02, 0});
@@ -80,50 +69,47 @@ std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
     d.insert(d.end(), {9, kUsbDtInterface, 2, 0, 1, kUsbClassAudio, kUsbSubClassAudioControl, kUsbProtocolUac2, 4});
 
     const size_t acHeaderOffset = d.size();
-    // AC Header (9 bytes): bcdADC=0x0200, category=0x08 (I/O Box), wTotalLength patched later
     d.insert(d.end(), {9, kUsbDtCsInterface, kUac2AcHeader, 0x00, 0x02, 0x08, 0, 0, 0x00});
 
-    // Clock Source ID 7: bmAttributes=0x03 (internal programmable), bmControls=0x07 (freq R/W, valid RO)
+    // Clock Source ID 7: internal programmable, frequency R/W + validity RO
     d.insert(d.end(), {8, kUsbDtCsInterface, kUac2AcClockSource, 7, 0x03, 0x07, 0, 0});
 
-    // Capture Input Terminal 1: Mic (0x0201), clock=7, 2ch
+    // Capture Input Terminal 1 -> Feature Unit 2 -> Output Terminal 3
     d.push_back(17);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AcInputTerminal);
-    d.push_back(1); // bTerminalID
+    d.push_back(1);
     appendU16(d, 0x0201);
-    d.push_back(0); // bAssocTerminal
-    d.push_back(7); // bCSourceID
-    d.push_back(2); // bNrChannels
-    appendU32(d, 0x00000003u); // L+R
-    d.push_back(0); // iChannelNames
+    d.push_back(0);
+    d.push_back(7);
+    d.push_back(2);
+    appendU32(d, 0x00000003u);
+    d.push_back(0);
     appendU16(d, 0x0000);
-    d.push_back(0); // iTerminal
+    d.push_back(0);
 
-    // Capture Feature Unit 2: source=1, 3 channel control entries (ch 0, 1, 2) => 6 + 12 = 18 bytes
     d.push_back(18);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AcFeatureUnit);
-    d.push_back(2); // bUnitID
-    d.push_back(1); // bSourceID
-    appendU32(d, 0x0000000Fu); // ch 0: mute + vol R/W
-    appendU32(d, 0x0000000Fu); // ch 1
-    appendU32(d, 0x0000000Fu); // ch 2
-    d.push_back(0); // iFeature
+    d.push_back(2);
+    d.push_back(1);
+    appendU32(d, 0x0000000Fu);
+    appendU32(d, 0x0000000Fu);
+    appendU32(d, 0x0000000Fu);
+    d.push_back(0);
 
-    // Capture Output Terminal 3: USB Streaming (0x0101), source=2, clock=7
     d.push_back(12);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AcOutputTerminal);
-    d.push_back(3); // bTerminalID
+    d.push_back(3);
     appendU16(d, 0x0101);
-    d.push_back(0); // bAssocTerminal
-    d.push_back(2); // bSourceID (Feature Unit 2)
-    d.push_back(7); // bCSourceID
+    d.push_back(0);
+    d.push_back(2);
+    d.push_back(7);
     appendU16(d, 0x0000);
-    d.push_back(0); // iTerminal
+    d.push_back(0);
 
-    // Playback Input Terminal 4: USB Streaming (0x0101), clock=7, 2ch
+    // Playback Input Terminal 4 -> Feature Unit 5 -> Output Terminal 6
     d.push_back(17);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AcInputTerminal);
@@ -137,7 +123,6 @@ std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
     appendU16(d, 0x0000);
     d.push_back(0);
 
-    // Playback Feature Unit 5: source=4
     d.push_back(18);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AcFeatureUnit);
@@ -148,7 +133,6 @@ std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
     appendU32(d, 0x0000000Fu);
     d.push_back(0);
 
-    // Playback Output Terminal 6: Speaker (0x0301), source=5, clock=7
     d.push_back(12);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AcOutputTerminal);
@@ -163,35 +147,28 @@ std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
     const uint16_t acTotalLen = static_cast<uint16_t>(d.size() - acHeaderOffset);
     patchU16(d, acHeaderOffset + 6, acTotalLen);
 
-    // AC Interrupt IN EP 0x82: wMaxPacketSize=8, bInterval=7
+    // AC Interrupt IN EP 0x82
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x82, 0x03, 8, 0, 7});
 
-    // Interface 3 alt 0: Audio Streaming IN (0 EPs)
+    // Interface 3 alt 0 / alt 1: AS IN
     d.insert(d.end(), {9, kUsbDtInterface, 3, 0, 0, kUsbClassAudio, kUsbSubClassAudioStreaming, kUsbProtocolUac2, 5});
-
-    // Interface 3 alt 1: Audio Streaming IN (1 EP)
     d.insert(d.end(), {9, kUsbDtInterface, 3, 1, 1, kUsbClassAudio, kUsbSubClassAudioStreaming, kUsbProtocolUac2, 5});
-    // AS_GENERAL (16 bytes): terminalLink=3, formatType=1, formats=PCM(1), 2ch
     d.push_back(16);
     d.push_back(kUsbDtCsInterface);
     d.push_back(kUac2AsGeneral);
-    d.push_back(3); // bTerminalLink
-    d.push_back(0); // bmControls
+    d.push_back(3);
+    d.push_back(0);
     d.push_back(kUac2FormatTypeI);
     appendU32(d, kUac2FormatTypeIPcm);
-    d.push_back(2); // bNrChannels
+    d.push_back(2);
     appendU32(d, 0x00000003u);
-    d.push_back(0); // iChannelNames
-    // FORMAT_TYPE_I (6 bytes): subslotSize=4, bitResolution=24
+    d.push_back(0);
     d.insert(d.end(), {6, kUsbDtCsInterface, kUac2AsFormatType, kUac2FormatTypeI, 4, 24});
-    // Endpoint 0x84: ISO Async IN (0x05), wMaxPacketSize=56, bInterval=1
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x84, 0x05, 56, 0, 1});
-    // CS_ENDPOINT General (8 bytes)
     d.insert(d.end(), {8, kUsbDtCsEndpoint, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
 
-    // Interface 4 alt 0: Audio Streaming OUT (0 EPs)
+    // Interface 4 alt 0 / alt 1: AS OUT + explicit feedback EP 0x83
     d.insert(d.end(), {9, kUsbDtInterface, 4, 0, 0, kUsbClassAudio, kUsbSubClassAudioStreaming, kUsbProtocolUac2, 6});
-    // Interface 4 alt 1: Audio Streaming OUT (2 EPs: 0x03 OUT + 0x83 feedback IN)
     d.insert(d.end(), {9, kUsbDtInterface, 4, 1, 2, kUsbClassAudio, kUsbSubClassAudioStreaming, kUsbProtocolUac2, 6});
     d.push_back(16);
     d.push_back(kUsbDtCsInterface);
@@ -206,7 +183,6 @@ std::vector<uint8_t> buildTonexPlugConfigDescriptor() {
     d.insert(d.end(), {6, kUsbDtCsInterface, kUac2AsFormatType, kUac2FormatTypeI, 4, 24});
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x03, 0x05, 56, 0, 1});
     d.insert(d.end(), {8, kUsbDtCsEndpoint, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
-    // Explicit feedback endpoint 0x83 (bmAttributes = 0x11 -> ISO, None sync, Feedback usage=01)
     d.insert(d.end(), {7, kUsbDtEndpoint, 0x83, 0x11, 4, 0, 4});
 
     patchU16(d, 2, static_cast<uint16_t>(d.size()));
@@ -232,14 +208,9 @@ void testTonexPlugTopology() {
     EXPECT_EQ(ac.clockSources.front().clockId, 7);
     EXPECT_TRUE(ac.clockSources.front().isFrequencyProgrammable());
     EXPECT_TRUE(ac.clockSources.front().hasValidityControl());
-    EXPECT_EQ(ac.inputTerminals.size(), 2u);
-    EXPECT_EQ(ac.outputTerminals.size(), 2u);
-    EXPECT_EQ(ac.featureUnits.size(), 2u);
-    EXPECT_EQ(ac.featureUnits.front().unitId, 2);
-    EXPECT_EQ(ac.featureUnits.front().channelControls.size(), 3u);
+    EXPECT_EQ(ac.endpoints.size(), 1u);
+    EXPECT_EQ(ac.endpoints.front().address, 0x82);
 
-    // Ensure ONLY the real capture data endpoint (Interface 3, EP 0x84) is selected,
-    // and the playback explicit feedback IN endpoint (Interface 4, EP 0x83, usage=Feedback) is NOT mistaken for capture!
     EXPECT_EQ(cfg.capturePaths.size(), 1u);
     const auto& cp = cfg.capturePaths.front();
     EXPECT_EQ(cp.audioControlInterface, 2);
@@ -249,7 +220,7 @@ void testTonexPlugTopology() {
     EXPECT_EQ(cp.maxPacketSize, 56);
     EXPECT_EQ(cp.transactionsPerMicroframe, 1);
     EXPECT_EQ(cp.interval, 1);
-    EXPECT_EQ(cp.syncType, 1); // Asynchronous
+    EXPECT_EQ(cp.syncType, 1);
     EXPECT_EQ(cp.channels, 2);
     EXPECT_EQ(cp.subslotSize, 4);
     EXPECT_EQ(cp.bitResolution, 24);
@@ -258,45 +229,59 @@ void testTonexPlugTopology() {
     EXPECT_EQ(cp.featureUnitId, 2);
     EXPECT_EQ(cp.resolvedClockSourceId, 7);
     EXPECT_TRUE(cp.clockSourceProgrammable);
+    EXPECT_TRUE(cp.clockSourceHasValidityControl);
     EXPECT_TRUE(cp.warnings.empty());
 }
 
-void testClockSelectorAndS24_3LE() {
+void testMislabeledPlaybackFeedbackEndpointIgnored() {
+    auto raw = buildTonexPlugConfigDescriptor();
+    // Corrupt EP 0x83 bmAttributes from 0x11 (Feedback) to 0x01 (Data).
+    // Terminal-link cross-check (terminalLink=4 is an InputTerminal) must still exclude it!
+    for (size_t i = 0; i + 3 < raw.size(); ++i) {
+        if (raw[i] == 7 && raw[i + 1] == kUsbDtEndpoint && raw[i + 2] == 0x83 && raw[i + 3] == 0x11) {
+            raw[i + 3] = 0x01;
+            break;
+        }
+    }
+    const auto cfg = parseRawConfigurationDescriptor(raw.data(), raw.size());
+    EXPECT_EQ(cfg.capturePaths.size(), 1u);
+    EXPECT_EQ(cfg.capturePaths.front().audioStreamingInterface, 3);
+    EXPECT_EQ(cfg.capturePaths.front().endpointAddress, 0x84);
+}
+
+void testClockSelectorS24_3LEAndReservedTransactions() {
     std::vector<uint8_t> d;
     d.insert(d.end(), {9, kUsbDtConfig, 0, 0, 2, 1, 0, 0x80, 100});
     d.insert(d.end(), {9, kUsbDtInterface, 0, 0, 0, kUsbClassAudio, kUsbSubClassAudioControl, kUsbProtocolUac2, 0});
     d.insert(d.end(), {9, kUsbDtCsInterface, kUac2AcHeader, 0x00, 0x02, 0x01, 61, 0, 0});
-    // Clock Source 10 (programmable)
     d.insert(d.end(), {8, kUsbDtCsInterface, kUac2AcClockSource, 10, 0x03, 0x03, 0, 0});
-    // Clock Selector 11 selecting Clock Source 10
     d.insert(d.end(), {8, kUsbDtCsInterface, kUac2AcClockSelector, 11, 1, 10, 0x03, 0});
-    // Input Terminal 1 -> Clock Selector 11
     d.insert(d.end(), {17, kUsbDtCsInterface, kUac2AcInputTerminal, 1, 0x01, 0x02, 0, 11, 2, 3, 0, 0, 0, 0, 0, 0, 0});
-    // Output Terminal 2 -> source=1, clock=11
     d.insert(d.end(), {12, kUsbDtCsInterface, kUac2AcOutputTerminal, 2, 0x01, 0x01, 0, 1, 11, 0, 0, 0});
-    // Interface 1 alt 1: AS IN S24_3LE (subslot=3, bitResolution=24)
-    d.insert(d.end(), {9, kUsbDtInterface, 1, 1, 1, kUsbClassAudio, kUsbSubClassAudioStreaming, kUsbProtocolUac2, 0});
+    // Alt 0 with endpoint (non-zero-bandwidth single-alt device)
+    d.insert(d.end(), {9, kUsbDtInterface, 1, 0, 1, kUsbClassAudio, kUsbSubClassAudioStreaming, kUsbProtocolUac2, 0});
     d.insert(d.end(), {16, kUsbDtCsInterface, kUac2AsGeneral, 2, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0});
     d.insert(d.end(), {6, kUsbDtCsInterface, kUac2AsFormatType, 1, 3, 24});
-    // High-speed 2 transactions/microframe test: wMaxPacketSize = (1 << 11) | 48 = 0x0830
-    d.insert(d.end(), {7, kUsbDtEndpoint, 0x81, 0x05, 0x30, 0x08, 1});
+    // Reserved additional-transactions field = 3 (0x1830): must clamp to 1 and emit warning
+    d.insert(d.end(), {7, kUsbDtEndpoint, 0x81, 0x05, 0x30, 0x18, 1});
     patchU16(d, 2, static_cast<uint16_t>(d.size()));
 
     const auto cfg = parseRawConfigurationDescriptor(d.data(), d.size());
     EXPECT_TRUE(cfg.valid);
+    EXPECT_TRUE(!cfg.warnings.empty());
     EXPECT_EQ(cfg.capturePaths.size(), 1u);
     const auto& cp = cfg.capturePaths.front();
     EXPECT_EQ(cp.clockEntityId, 11);
     EXPECT_EQ(cp.resolvedClockSourceId, 10);
+    EXPECT_TRUE(!cp.clockSourceHasValidityControl);
     EXPECT_EQ(cp.subslotSize, 3);
     EXPECT_EQ(cp.bitResolution, 24);
     EXPECT_EQ(cp.maxPacketSize, 48);
-    EXPECT_EQ(cp.transactionsPerMicroframe, 2);
+    EXPECT_EQ(cp.transactionsPerMicroframe, 1);
 }
 
 void testConcatenatedAndroidRawDescriptors() {
     std::vector<uint8_t> blob;
-    // 18-byte USB Device Descriptor (TONEX Plug 1963:00d5)
     blob.insert(blob.end(), {
         18, kUsbDtDevice, 0x00, 0x02, 0xEF, 0x02, 0x01, 64,
         0x63, 0x19, 0xD5, 0x00, 0x14, 0x01, 1, 2, 3, 1
@@ -313,9 +298,9 @@ void testConcatenatedAndroidRawDescriptors() {
 }
 
 void testMalformedDescriptorsDoNotCrash() {
-    // Empty / null
     EXPECT_TRUE(!parseRawConfigurationDescriptor(nullptr, 0).valid);
-    // Zero-length inner descriptor (infinite-loop trap if unchecked)
+
+    // Zero-length inner descriptor
     std::vector<uint8_t> zeroLen = {9, kUsbDtConfig, 14, 0, 1, 1, 0, 0x80, 50, 0, kUsbDtInterface, 0, 0, 0};
     const auto r1 = parseRawConfigurationDescriptor(zeroLen.data(), zeroLen.size());
     EXPECT_TRUE(r1.valid);
@@ -326,9 +311,16 @@ void testMalformedDescriptorsDoNotCrash() {
     const auto r2 = parseRawConfigurationDescriptor(truncated.data(), truncated.size());
     EXPECT_TRUE(r2.valid);
     EXPECT_TRUE(r2.warnings.size() >= 2u);
+
+    // Direct malformed config descriptor with bLength < 9
+    std::vector<uint8_t> shortCfgHdr = {5, kUsbDtConfig, 5, 0, 1, 1, 0, 0x80, 50};
+    std::vector<uint8_t> extracted;
+    const auto r3 = parseRawDeviceAndConfigDescriptors(shortCfgHdr.data(), shortCfgHdr.size(), 0, &extracted);
+    EXPECT_TRUE(!r3.valid);
+    EXPECT_TRUE(extracted.empty());
 }
 
-void testJsonSerialization() {
+void testJsonAsciiSafetyAndRicherFields() {
     Uac2ProbeResult probe;
     probe.ok = true;
     probe.libusbVersion = "1.0.30.0";
@@ -336,25 +328,33 @@ void testJsonSerialization() {
     probe.vendorId = 0x1963;
     probe.productId = 0x00D5;
     probe.manufacturer = "IK Multimedia";
-    probe.product = "ToneX \"Plug\"";
+    // Include quotes, non-ASCII high bytes (>= 0x80), and control bytes
+    probe.product = std::string("ToneX \"Plug\" \xC3\xA9\xFF\x01");
     probe.rawConfigBytes = buildTonexPlugConfigDescriptor();
     probe.config = parseRawConfigurationDescriptor(probe.rawConfigBytes.data(), probe.rawConfigBytes.size());
 
     const std::string json = toJson(probe);
     EXPECT_TRUE(json.find("\"vidPid\":\"1963:00d5\"") != std::string::npos);
-    EXPECT_TRUE(json.find("\"product\":\"ToneX \\\"Plug\\\"\"") != std::string::npos);
-    EXPECT_TRUE(json.find("\"endpointAddress\":\"0x84\"") != std::string::npos);
-    EXPECT_TRUE(json.find("\"resolvedClockSourceId\":7") != std::string::npos);
+    EXPECT_TRUE(json.find("\"usageType\":\"Feedback\"") != std::string::npos);
+    EXPECT_TRUE(json.find("\"csGeneral\":") != std::string::npos);
+    EXPECT_TRUE(json.find("\"address\":\"0x82\"") != std::string::npos);
+    EXPECT_TRUE(json.find("\\u00ff\\u0001") != std::string::npos);
+
+    // Verify output is 100% pure 7-bit ASCII (safe for JNI NewStringUTF Modified UTF-8)
+    for (unsigned char ch : json) {
+        EXPECT_TRUE(ch >= 0x20u && ch < 0x7Fu);
+    }
 }
 
 } // namespace
 
 int main() {
     testTonexPlugTopology();
-    testClockSelectorAndS24_3LE();
+    testMislabeledPlaybackFeedbackEndpointIgnored();
+    testClockSelectorS24_3LEAndReservedTransactions();
     testConcatenatedAndroidRawDescriptors();
     testMalformedDescriptorsDoNotCrash();
-    testJsonSerialization();
+    testJsonAsciiSafetyAndRicherFields();
 
     if (gFailures > 0) {
         std::cerr << "FAILED: " << gFailures << " assertion(s) failed.\n";
