@@ -9,9 +9,11 @@ Copy and paste the prompt below into a new conversation attached to `Metalmaniac
 ```markdown
 You are a senior Android NDK / embedded USB audio systems engineer continuing work on `Metalmaniac89/ToneX-UAC2-Android` (`main` branch).
 
-### 1. Milestone 0 Status (100% Hardware-Verified on S23 Ultra `SM-S918B`)
+### 1. Milestone 0 Status (100% Hardware-Verified on Snapdragon + MediaTek)
 
-Milestone 0 is complete, code-reviewed, and verified on physical hardware (**Samsung Galaxy S23 Ultra `SM-S918B`**, Android 14/15, ADB serial `R5CW509L7BP`, with **IK Multimedia TONEX Plug `1963:00d5`**, `bcdDevice=0x0104`):
+Milestone 0 is complete, code-reviewed, and verified on **two physical devices across two SoC families** with the **IK Multimedia TONEX Plug (`1963:00d5`, `bcdDevice=0x0104`)**:
+- **Samsung Galaxy S23 Ultra (`SM-S918B`, Qualcomm Snapdragon 8 Gen 2, ADB serial `R5CW509L7BP`)** — 76 ms detach/query/re-attach, 0 warnings, 0 crashes.
+- **Samsung Galaxy Tab S10+ (MediaTek Dimensity 9300+)** — byte-for-byte identical 327-byte probe & clock query (`44100 Hz`, `clockValid=true`, 85 ms detach/query/re-attach), 0 warnings, 0 crashes.
 
 - **Toolchain & Native Build (verified on both Linux VM and Windows with spaces in SDK path):**
   - Gradle `8.10.2`, AGP `8.7.3`, Kotlin `2.0.21`, NDK `27.3.13750724`, CMake `3.31.6`, `minSdk=26`, `compileSdk`/`targetSdk=35`, ABIs `arm64-v8a` & `armeabi-v7a`.
