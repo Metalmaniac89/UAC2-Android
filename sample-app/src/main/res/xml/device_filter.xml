@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- IK Multimedia TONEX Plug (VID 0x1963 = 6499, PID 0x00d5 = 213) -->
+    <usb-device vendor-id="6499" product-id="213" />
+    <!-- Generic USB Audio Class (class 1) -->
+    <usb-device class="1" />
+</resources>
