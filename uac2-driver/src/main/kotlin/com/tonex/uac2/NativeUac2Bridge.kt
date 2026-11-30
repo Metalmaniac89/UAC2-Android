@@ -30,6 +30,44 @@ object NativeUac2Bridge {
         return Uac2ProbeReport.fromJson(json)
     }
 
+    fun startCapture(
+        fd: Int,
+        vendorId: Int,
+        productId: Int,
+        rawDescriptors: ByteArray?,
+        config: Uac2CaptureConfig = Uac2CaptureConfig(),
+    ): Uac2CaptureStartResult {
+        val json = nativeStartCapture(
+            fd = fd,
+            vid = vendorId,
+            pid = productId,
+            rawDescriptors = rawDescriptors,
+            requestedSampleRateHz = config.requestedSampleRateHz,
+            numUrbs = config.numUrbs,
+            packetsPerUrb = config.packetsPerUrb,
+            ringCapacityFrames = config.ringCapacityFrames,
+        )
+        return Uac2CaptureStartResult.fromJson(json)
+    }
+
+    fun readSamples(
+        sessionHandle: Long,
+        outBuffer: FloatArray,
+        offsetFloats: Int = 0,
+        maxFrames: Int,
+    ): Int = nativeReadSamples(sessionHandle, outBuffer, offsetFloats, maxFrames)
+
+    fun getCaptureStats(
+        sessionHandle: Long,
+        outStats: LongArray,
+    ): Boolean = nativeGetCaptureStats(sessionHandle, outStats)
+
+    fun stopCapture(sessionHandle: Long) {
+        if (sessionHandle > 0L) {
+            nativeStopCapture(sessionHandle)
+        }
+    }
+
     @JvmStatic
     private external fun nativeGetLibusbVersion(): String
 
@@ -41,4 +79,33 @@ object NativeUac2Bridge {
         rawDescriptors: ByteArray?,
         allowTemporaryDetachForClockQuery: Boolean,
     ): String
+
+    @JvmStatic
+    private external fun nativeStartCapture(
+        fd: Int,
+        vid: Int,
+        pid: Int,
+        rawDescriptors: ByteArray?,
+        requestedSampleRateHz: Int,
+        numUrbs: Int,
+        packetsPerUrb: Int,
+        ringCapacityFrames: Int,
+    ): String
+
+    @JvmStatic
+    private external fun nativeReadSamples(
+        sessionHandle: Long,
+        outBuffer: FloatArray,
+        offsetFloats: Int,
+        maxFrames: Int,
+    ): Int
+
+    @JvmStatic
+    private external fun nativeGetCaptureStats(
+        sessionHandle: Long,
+        outStats: LongArray,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeStopCapture(sessionHandle: Long)
 }

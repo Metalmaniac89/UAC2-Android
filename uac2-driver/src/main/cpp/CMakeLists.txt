@@ -7,10 +7,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(UAC2_BUILD_TESTS "Build host-side C++ unit tests for uac2_core" OFF)
 
-# Pure C++17 UAC2 descriptor parser & JSON serializer (no libusb / JNI dependency)
+# Pure C++17 UAC2 core: descriptor parser, lock-free SPSC ring buffer, PCM decoders, WAV writer
+# (no libusb / JNI dependency; 100% host-testable via ctest)
 add_library(uac2_core STATIC
     uac2_descriptors.cpp
     uac2_descriptors.h
+    spsc_ring_buffer.h
+    pcm_decoder.cpp
+    pcm_decoder.h
+    wav_writer.cpp
+    wav_writer.h
 )
 
 target_include_directories(uac2_core PUBLIC
@@ -43,12 +49,12 @@ if(ANDROID)
         ${LIBUSB_DIR}/libusb/os/linux_netlink.c
     )
 
-    target_include_directories(usb1.0
-        PRIVATE
-            ${LIBUSB_DIR}/android
-            ${LIBUSB_DIR}/libusb/os
-        SYSTEM PUBLIC
-            ${LIBUSB_DIR}/libusb
+    target_include_directories(usb1.0 PRIVATE
+        ${LIBUSB_DIR}/android
+        ${LIBUSB_DIR}/libusb/os
+    )
+    target_include_directories(usb1.0 SYSTEM PUBLIC
+        ${LIBUSB_DIR}/libusb
     )
 
     # Modern Android Bionic (API 21+, minSdk=26) provides eventfd, timerfd, and
@@ -77,6 +83,8 @@ if(ANDROID)
         usb_context.h
         uac2_probe.cpp
         uac2_probe.h
+        uac2_capture.cpp
+        uac2_capture.h
         jni_bridge.cpp
     )
 
@@ -106,6 +114,8 @@ endif()
 
 if(UAC2_BUILD_TESTS)
     enable_testing()
+    find_package(Threads REQUIRED)
+
     add_executable(test_uac2_descriptors
         tests/test_uac2_descriptors.cpp
     )
@@ -116,4 +126,15 @@ if(UAC2_BUILD_TESTS)
     )
     target_link_libraries(test_uac2_descriptors PRIVATE uac2_core)
     add_test(NAME uac2_descriptor_tests COMMAND test_uac2_descriptors)
+
+    add_executable(test_uac2_audio_pipeline
+        tests/test_uac2_audio_pipeline.cpp
+    )
+    target_compile_options(test_uac2_audio_pipeline PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+    target_link_libraries(test_uac2_audio_pipeline PRIVATE uac2_core Threads::Threads)
+    add_test(NAME uac2_audio_pipeline_tests COMMAND test_uac2_audio_pipeline)
 endif()

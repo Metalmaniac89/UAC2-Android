@@ -11,7 +11,11 @@ import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 
@@ -192,11 +196,97 @@ class Uac2UsbManager(context: Context) : Closeable {
                 allowTemporaryDetachForClockQuery = allowTemporaryDetachForClockQuery,
             )
             Result.success(report)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.e(TAG, "Native probe failed for ${device.deviceName}", t)
             Result.failure(t)
         } finally {
             runCatching { connection.close() }
+        }
+    }
+
+    /**
+     * Opens a [UsbDeviceConnection] and starts a real-time native UAC2 ISO IN capture session.
+     *
+     * On success, ownership of the open [UsbDeviceConnection] transfers to the returned
+     * [Uac2CaptureSession], which guarantees `NativeUac2Bridge.stopCapture()` finishes
+     * before `connection.close()` is called. On failure, [UsbDeviceConnection] is closed
+     * immediately before returning.
+     */
+    suspend fun openCaptureSession(
+        device: UsbDevice,
+        config: Uac2CaptureConfig = Uac2CaptureConfig(),
+    ): Result<Uac2CaptureSession> {
+        val callerContext = currentCoroutineContext()
+        return withContext(Dispatchers.IO + NonCancellable) {
+            if (!callerContext.isActive) {
+                throw CancellationException("Capture startup cancelled")
+            }
+            if (!usbManager.hasPermission(device)) {
+                return@withContext Result.failure(
+                    SecurityException("USB permission not granted for ${device.deviceName}")
+                )
+            }
+
+            val connection = usbManager.openDevice(device)
+                ?: return@withContext Result.failure(
+                    IllegalStateException("UsbManager.openDevice() returned null for ${device.deviceName}")
+                )
+
+            var startedSessionHandle = 0L
+            var handoffSucceeded = false
+            try {
+                val fd = connection.fileDescriptor
+                if (fd < 0) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Invalid USB file descriptor ($fd) for ${device.deviceName}")
+                    )
+                }
+                val rawDescriptors = runCatching { connection.rawDescriptors }.getOrNull()
+                val startResult = NativeUac2Bridge.startCapture(
+                    fd = fd,
+                    vendorId = device.vendorId,
+                    productId = device.productId,
+                    rawDescriptors = rawDescriptors,
+                    config = config,
+                )
+                if (!startResult.ok || startResult.sessionHandle <= 0L) {
+                    val msg = startResult.errorMessage.ifBlank { "Native capture failed to start" }
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+                startedSessionHandle = startResult.sessionHandle
+
+                val session = Uac2CaptureSession(
+                    usbDevice = device,
+                    connection = connection,
+                    sessionHandle = startResult.sessionHandle,
+                    streamInfo = startResult,
+                )
+                handoffSucceeded = true
+
+                // If caller coroutine was cancelled while native startup was in flight,
+                // tear down immediately so neither native threads nor the Android FD leak.
+                if (!callerContext.isActive) {
+                    session.stop()
+                    throw CancellationException("Capture startup cancelled")
+                }
+
+                Result.success(session)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to start UAC2 capture for ${device.deviceName}", t)
+                Result.failure(t)
+            } finally {
+                if (!handoffSucceeded) {
+                    if (startedSessionHandle > 0L) {
+                        runCatching { NativeUac2Bridge.stopCapture(startedSessionHandle) }
+                            .onFailure { Log.w(TAG, "Error stopping aborted capture session", it) }
+                    }
+                    runCatching { connection.close() }
+                }
+            }
         }
     }
 

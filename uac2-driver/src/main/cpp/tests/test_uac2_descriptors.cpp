@@ -365,8 +365,10 @@ std::vector<uint8_t> hexToBytes(const char* hex) {
 }
 
 void testRealTonexPlugHardwareDescriptor327Bytes() {
-    // Exact 327-byte active Configuration Descriptor captured from IK Multimedia TONEX Plug
-    // (1963:00d5, bcdDevice=0x0104) on Samsung Galaxy S23 Ultra (SM-S918B) in Milestone 0.
+    // Exact 327-byte active Configuration Descriptor captured byte-for-byte identically from
+    // IK Multimedia TONEX Plug (1963:00d5, bcdDevice=0x0104) on both:
+    //   - Samsung Galaxy S23 Ultra (SM-S918B, Qualcomm Snapdragon 8 Gen 2)
+    //   - Samsung Galaxy Tab S10+ (MediaTek Dimensity 9300+)
     static const char* kRealRawConfigHex =
         "09024701050100c032080b000202020006090400000102020000052400100105"
         "240101010424020605240600010705860310000709040100020a000000070587"
@@ -411,6 +413,54 @@ void testRealTonexPlugHardwareDescriptor327Bytes() {
     EXPECT_TRUE(cp.clockSourceProgrammable);
     EXPECT_TRUE(cp.clockSourceHasValidityControl);
     EXPECT_TRUE(cp.warnings.empty());
+
+    // Regression: verify exact AC topology (Clock Source 7 & Feature Unit 2 controls)
+    // used by Milestone 1 capture startup on S23 Ultra & Tab S10+.
+    EXPECT_EQ(cfg.audioControls.size(), 1u);
+    const auto& ac = cfg.audioControls.front();
+    EXPECT_EQ(ac.interfaceNumber, 2);
+    EXPECT_EQ(ac.clockSources.size(), 1u);
+    EXPECT_EQ(ac.clockSources.front().clockId, 7);
+    EXPECT_EQ(ac.clockSources.front().attributes, 0x03);
+    EXPECT_EQ(ac.clockSources.front().controls, 0x07);
+    EXPECT_TRUE(ac.clockSources.front().isFrequencyProgrammable());
+    EXPECT_TRUE(ac.clockSources.front().hasValidityControl());
+
+    bool foundFu2 = false;
+    for (const auto& fu : ac.featureUnits) {
+        if (fu.unitId == 2) {
+            foundFu2 = true;
+            EXPECT_EQ(fu.sourceId, 1);
+            EXPECT_EQ(fu.channelControls.size(), 3u);
+            EXPECT_EQ(fu.channelControls[0], 0x0000000Fu); // Master Mute + Volume R/W
+            EXPECT_EQ(fu.channelControls[1], 0x0000000Fu); // Ch1 Mute + Volume R/W
+            EXPECT_EQ(fu.channelControls[2], 0x0000000Fu); // Ch2 Mute + Volume R/W
+        }
+    }
+    EXPECT_TRUE(foundFu2);
+
+    // Regression: verify concatenated Android UsbDeviceConnection.getRawDescriptors() fallback
+    // (18-byte device descriptor with bcdDevice=0x0104 + exact 327-byte Tab S10+/S23U config)
+    // yields the identical parsed configuration and capture path.
+    std::vector<uint8_t> androidBlob = {
+        18, kUsbDtDevice, 0x00, 0x02, 0xEF, 0x02, 0x01, 64,
+        0x63, 0x19, 0xD5, 0x00, 0x04, 0x01, 1, 2, 3, 1
+    };
+    androidBlob.insert(androidBlob.end(), bytes.begin(), bytes.end());
+    std::vector<uint8_t> extracted;
+    const auto fallbackCfg = parseRawDeviceAndConfigDescriptors(
+        androidBlob.data(),
+        androidBlob.size(),
+        1,
+        &extracted);
+    EXPECT_TRUE(fallbackCfg.valid);
+    EXPECT_TRUE(fallbackCfg.warnings.empty());
+    EXPECT_EQ(extracted.size(), 327u);
+    EXPECT_TRUE(extracted == bytes);
+    EXPECT_EQ(fallbackCfg.capturePaths.size(), 1u);
+    EXPECT_EQ(fallbackCfg.capturePaths.front().endpointAddress, 0x84);
+    EXPECT_EQ(fallbackCfg.capturePaths.front().featureUnitId, 2);
+    EXPECT_EQ(fallbackCfg.capturePaths.front().resolvedClockSourceId, 7);
 }
 
 } // namespace
