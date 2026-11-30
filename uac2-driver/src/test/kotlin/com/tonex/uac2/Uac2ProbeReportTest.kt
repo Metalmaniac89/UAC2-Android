@@ -58,6 +58,7 @@ class Uac2ProbeReportTest {
                     "clockEntityId": 7,
                     "resolvedClockSourceId": 7,
                     "clockSourceProgrammable": true,
+                    "clockSourceHasValidityControl": true,
                     "warnings": []
                   }
                 ],
@@ -95,6 +96,7 @@ class Uac2ProbeReportTest {
         assertEquals(56, cp.maxPacketSize)
         assertEquals(7, cp.resolvedClockSourceId)
         assertEquals(2, cp.featureUnitId)
+        assertTrue(cp.clockSourceHasValidityControl)
 
         assertEquals(44100L, report.clockQuery.currentSampleRateHz)
         assertTrue(report.clockQuery.clockValid)

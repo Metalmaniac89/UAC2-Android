@@ -346,10 +346,78 @@ void testJsonAsciiSafetyAndRicherFields() {
     }
 }
 
+std::vector<uint8_t> hexToBytes(const char* hex) {
+    std::vector<uint8_t> out;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi >= 0 && lo >= 0) {
+            out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+        }
+    }
+    return out;
+}
+
+void testRealTonexPlugHardwareDescriptor327Bytes() {
+    // Exact 327-byte active Configuration Descriptor captured from IK Multimedia TONEX Plug
+    // (1963:00d5, bcdDevice=0x0104) on Samsung Galaxy S23 Ultra (SM-S918B) in Milestone 0.
+    static const char* kRealRawConfigHex =
+        "09024701050100c032080b000202020006090400000102020000052400100105"
+        "240101010424020605240600010705860310000709040100020a000000070587"
+        "0240000007050702000200080b02030100200009040200010101200209240100"
+        "02086f000008240a070307000b11240201010200070200000000000000001224"
+        "0602010f0000000f0000000f000000000c240303010100020700000a11240204"
+        "0101000702000000000000000912240605040f0000000f0000000f000000000c"
+        "2403060103000507000000070582030800070904030000010220040904030101"
+        "010220041024010300010100000002000000000c062402010418070584053800"
+        "0108250100000200000904040000010220050904040102010220051024010400"
+        "010100000002000000000e062402010418070503053800010825010000020000"
+        "07058311040004";
+
+    const auto bytes = hexToBytes(kRealRawConfigHex);
+    EXPECT_EQ(bytes.size(), 327u);
+
+    const auto cfg = parseRawConfigurationDescriptor(bytes.data(), bytes.size());
+    EXPECT_TRUE(cfg.valid);
+    EXPECT_TRUE(cfg.warnings.empty());
+    EXPECT_EQ(cfg.declaredTotalLength, 327);
+    EXPECT_EQ(cfg.parsedBytes, 327u);
+    EXPECT_EQ(cfg.declaredNumInterfaces, 5);
+    EXPECT_EQ(cfg.interfaces.size(), 7u);
+    EXPECT_EQ(cfg.capturePaths.size(), 1u);
+
+    const auto& cp = cfg.capturePaths.front();
+    EXPECT_EQ(cp.audioControlInterface, 2);
+    EXPECT_EQ(cp.audioStreamingInterface, 3);
+    EXPECT_EQ(cp.activeAltSetting, 1);
+    EXPECT_EQ(cp.endpointAddress, 0x84);
+    EXPECT_EQ(cp.maxPacketSize, 56);
+    EXPECT_EQ(cp.transactionsPerMicroframe, 1);
+    EXPECT_EQ(cp.interval, 1);
+    EXPECT_EQ(cp.syncType, 1);
+    EXPECT_EQ(cp.channels, 2);
+    EXPECT_EQ(cp.subslotSize, 4);
+    EXPECT_EQ(cp.bitResolution, 24);
+    EXPECT_EQ(cp.outputTerminalId, 3);
+    EXPECT_EQ(cp.inputTerminalId, 1);
+    EXPECT_EQ(cp.featureUnitId, 2);
+    EXPECT_EQ(cp.resolvedClockSourceId, 7);
+    EXPECT_TRUE(cp.clockSourceProgrammable);
+    EXPECT_TRUE(cp.clockSourceHasValidityControl);
+    EXPECT_TRUE(cp.warnings.empty());
+}
+
 } // namespace
 
 int main() {
     testTonexPlugTopology();
+    testRealTonexPlugHardwareDescriptor327Bytes();
     testMislabeledPlaybackFeedbackEndpointIgnored();
     testClockSelectorS24_3LEAndReservedTransactions();
     testConcatenatedAndroidRawDescriptors();

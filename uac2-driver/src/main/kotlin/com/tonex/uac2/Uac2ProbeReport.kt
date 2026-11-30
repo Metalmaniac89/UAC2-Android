@@ -22,6 +22,7 @@ data class Uac2CapturePathReport(
     val clockEntityId: Int,
     val resolvedClockSourceId: Int,
     val clockSourceProgrammable: Boolean,
+    val clockSourceHasValidityControl: Boolean,
     val warnings: List<String>,
 )
 
@@ -249,6 +250,7 @@ data class Uac2ProbeReport(
                     clockEntityId = obj.optInt("clockEntityId"),
                     resolvedClockSourceId = obj.optInt("resolvedClockSourceId"),
                     clockSourceProgrammable = obj.optBoolean("clockSourceProgrammable"),
+                    clockSourceHasValidityControl = obj.optBoolean("clockSourceHasValidityControl"),
                     warnings = parseStringList(obj.optJSONArray("warnings")),
                 )
             }
