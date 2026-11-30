@@ -88,9 +88,11 @@ if(ANDROID)
         -fvisibility-inlines-hidden
     )
 
-    # Hide all symbols from static archives (uac2_core, c++_static) so only JNIEXPORT
-    # functions are dynamically exported, and enforce 16 KB ELF page alignment.
+    # Force C++ driver mode even if Windows CMake shortens clang++.exe to 8.3 CLANG_~1.EXE
+    # (when Android SDK path contains spaces), hide static archive symbols (uac2_core, c++_static),
+    # and enforce 16 KB ELF page alignment.
     target_link_options(uac2_driver PRIVATE
+        "--driver-mode=g++"
         "-Wl,--exclude-libs,ALL"
         "-Wl,-z,max-page-size=16384"
     )
