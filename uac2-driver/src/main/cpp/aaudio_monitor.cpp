@@ -99,6 +99,7 @@ bool AaudioLiveMonitor::start(
         reconnectPending_ = false;
     }
 
+    bool started = false;
     {
         std::lock_guard<std::mutex> lock(streamMutex_);
         ring_.store(monitorRing, std::memory_order_release);
@@ -109,24 +110,37 @@ bool AaudioLiveMonitor::start(
         underruns_.store(0, std::memory_order_relaxed);
         sampleRateHz_.store(0, std::memory_order_relaxed);
         latencyMicros_.store(0, std::memory_order_relaxed);
+        started = openAndStartStreamLocked(/*isRecovery=*/false);
+    }
 
-        bool started = openAndStartStreamLocked(/*isRecovery=*/false);
-        if (!started) {
-            // One UI AudioFlinger occasionally returns transient AAUDIO_ERROR_DISCONNECTED
-            // right after USB route changes; perform a single clean retry after 120 ms.
-            std::this_thread::sleep_for(std::chrono::milliseconds(120));
-            started = openAndStartStreamLocked(/*isRecovery=*/false);
+    if (!started) {
+        // Attempt 1 closed its stream synchronously before returning; wipe any stale
+        // AAUDIO_ERROR_DISCONNECTED callback it may have queued so recoveryThread_ never
+        // immediately tears down a healthy stream opened on the retry.
+        {
+            std::lock_guard<std::mutex> rlock(recoveryMutex_);
+            reconnectPending_ = false;
         }
-        if (!started) {
+        // One UI AudioFlinger occasionally returns transient AAUDIO_ERROR_DISCONNECTED
+        // right after USB route changes; perform a single clean retry after 120 ms
+        // without holding streamMutex_.
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        started = openAndStartStreamLocked(/*isRecovery=*/false);
+    }
+
+    if (!started) {
+        {
+            std::lock_guard<std::mutex> lock(streamMutex_);
             ring_.store(nullptr, std::memory_order_release);
             feedEnabledFlag_.store(nullptr, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> rlock(recoveryMutex_);
-                recoveryShutdown_ = true;
-                reconnectPending_ = false;
-            }
-            return false;
         }
+        {
+            std::lock_guard<std::mutex> rlock(recoveryMutex_);
+            recoveryShutdown_ = true;
+            reconnectPending_ = false;
+        }
+        return false;
     }
 
     recoveryThread_ = std::thread(&AaudioLiveMonitor::recoveryThreadMain, this);
@@ -280,12 +294,30 @@ bool AaudioLiveMonitor::openAndStartStreamLocked(bool isRecovery) {
         }
     }
 
-    // Initialize ASRC targeting 50% midpoint occupancy of monitorRing
+    // Compute burst-adaptive ASRC target fill:
+    // - Low-latency paths (burst = 96..192 @ 48 kHz) target ~393..481 frames (~9..11 ms).
+    // - Large-burst BT A2DP HALs (burst = 480..1920 @ 48 kHz) scale up automatically so a single
+    //   AAudio callback never exceeds the buffered cushion and enters an underrun loop.
+    const size_t maxSafeTarget = std::max<size_t>(64u, ring->capacityFrames() / 2u);
+    size_t dynamicTargetFill = 512u;
+    if (framesPerBurst > 0) {
+        const size_t burstInFrames = static_cast<size_t>(std::ceil(
+            static_cast<double>(framesPerBurst) *
+            static_cast<double>(usbSampleRateHz_) / static_cast<double>(actualRate)));
+        const size_t usbUrbFrames = static_cast<size_t>(std::ceil(
+            static_cast<double>(usbSampleRateHz_) * 0.004)); // ~4 ms HS USB URB (~176f @ 44.1 kHz)
+        dynamicTargetFill = burstInFrames + usbUrbFrames + 128u;
+    }
+    const size_t targetFillFrames = std::clamp<size_t>(
+        dynamicTargetFill,
+        std::min<size_t>(384u, maxSafeTarget),
+        maxSafeTarget);
+
     AsrcResampler::Config asrcCfg;
     asrcCfg.nominalSrcRateHz = static_cast<double>(usbSampleRateHz_);
     asrcCfg.nominalDstRateHz = static_cast<double>(actualRate);
     asrcCfg.channels = kMonitorChannels;
-    asrcCfg.targetFillFrames = ring->capacityFrames() / 2u;
+    asrcCfg.targetFillFrames = targetFillFrames;
     asrcCfg.maxTrimRatio = 0.01; // +/-1% max trim; steady-state < 0.005%
     if (!resampler_.init(asrcCfg)) {
         MON_LOGE("Failed to initialize AsrcResampler (%u Hz -> %d Hz)",
@@ -321,13 +353,14 @@ bool AaudioLiveMonitor::openAndStartStreamLocked(bool isRecovery) {
     active_.store(true, std::memory_order_release);
     feedFlag->store(true, std::memory_order_release);
 
-    MON_LOGI("AAudio live monitor started: usb=%u Hz -> aaudio=%d Hz, devId=%d (actual=%d), burst=%d, buf=%d, estLat=%.1f ms",
+    MON_LOGI("AAudio live monitor started: usb=%u Hz -> aaudio=%d Hz, devId=%d (actual=%d), burst=%d, buf=%d, targetFill=%zu, estLat=%.1f ms",
              usbSampleRateHz_,
              actualRate,
              requestedDeviceId_,
              actualDeviceId,
              framesPerBurst,
              bufferSizeFrames,
+             asrcCfg.targetFillFrames,
              static_cast<double>(estMicros) / 1000.0);
     return true;
 }

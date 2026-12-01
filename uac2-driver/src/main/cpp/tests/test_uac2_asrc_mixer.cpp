@@ -556,12 +556,89 @@ void testAsrc60sLowLatency1024Ring() {
     expect(spec.sinadDb > 75.0, "low-lat 1024 ring: SINAD > 75 dB");
 }
 
+void testAsrc60sBluetoothLargeBurst960() {
+    // Simulates a Bluetooth A2DP HAL opening with framesPerBurst = 960 @ 48 kHz (20 ms)
+    // pulling 882 input frames per callback against 4 ms USB HS URB deliveries (176f/tick).
+    // With 4096-frame monitor ring and dynamic targetFill = ceil(960*44100/48000) + 177 + 128 = 1187:
+    // verifies 0 underruns, 0 overruns, locked fill, and >75 dB SINAD.
+    constexpr double kActualSrcRate = 44099.08;
+    constexpr double kActualDstRate = 48000.00;
+    constexpr uint8_t kChannels = 2;
+    constexpr size_t kRingCapacity = 4096;
+    constexpr size_t kTargetFill = 1187;
+    constexpr double kUsbTickSec = 0.004; // 4 ms USB HS URB
+    constexpr size_t kTotalUsbTicks = 15000; // 60s
+    constexpr size_t kBtBurstFrames = 960; // 20 ms @ 48 kHz (every 5 USB ticks)
+    constexpr double kToneFreqHz = 937.5;
+
+    SpscAudioRingBuffer ring;
+    expect(ring.init(kRingCapacity, kChannels), "BT 960-burst sim: ring init");
+
+    AsrcResampler asrc;
+    AsrcResampler::Config cfg;
+    cfg.nominalSrcRateHz = 44100.0;
+    cfg.nominalDstRateHz = 48000.0;
+    cfg.channels = kChannels;
+    cfg.targetFillFrames = kTargetFill;
+    cfg.maxTrimRatio = 0.01;
+    expect(asrc.init(cfg), "BT 960-burst sim: asrc init");
+
+    std::vector<float> inBurst(512 * kChannels, 0.0f);
+    std::vector<float> outBurst(kBtBurstFrames * kChannels, 0.0f);
+    std::vector<float> tailOut;
+    tailOut.reserve(9600 * kChannels);
+
+    double srcFrac = 0.0;
+    uint64_t srcIdx = 0;
+    double sumFill = 0.0;
+    size_t steadyCount = 0;
+
+    for (size_t tick = 0; tick < kTotalUsbTicks; ++tick) {
+        srcFrac += kActualSrcRate * kUsbTickSec;
+        const size_t nIn = static_cast<size_t>(srcFrac);
+        srcFrac -= static_cast<double>(nIn);
+        for (size_t i = 0; i < nIn; ++i) {
+            const double t = static_cast<double>(srcIdx++) / kActualSrcRate;
+            const float v = static_cast<float>(0.8 * std::sin(2.0 * kPi * kToneFreqHz * t));
+            inBurst[i * 2] = v;
+            inBurst[i * 2 + 1] = v;
+        }
+        ring.writeFrames(inBurst.data(), nIn);
+
+        // Pull 960 output frames every 20 ms (every 5 USB ticks)
+        if ((tick % 5u) == 4u) {
+            const double preFill = static_cast<double>(ring.availableFrames());
+            asrc.processFromRing(ring, outBurst.data(), kBtBurstFrames, 1.0f);
+            const double postFill = static_cast<double>(ring.availableFrames());
+            if (tick >= kTotalUsbTicks - 2500u) {
+                sumFill += 0.5 * (preFill + postFill);
+                ++steadyCount;
+            }
+            if (tick >= kTotalUsbTicks - 50u) {
+                tailOut.insert(tailOut.end(), outBurst.begin(), outBurst.end());
+            }
+        }
+    }
+
+    const double meanFill = sumFill / static_cast<double>(steadyCount);
+    const SpectralMetrics spec = analyzeSineSpectrum(tailOut, kChannels, 0, 1024, 4096, kActualDstRate, kToneFreqHz);
+    std::cout << "[ASRC BT 960f-burst 4096-ring 60s] meanFill=" << meanFill
+              << " SINAD=" << spec.sinadDb << "dB overruns=" << ring.overrunEvents()
+              << " underruns=" << asrc.underrunCount() << "\n";
+    expect(ring.overrunEvents() == 0, "BT 960-burst sim: 0 overruns");
+    expect(asrc.underrunCount() == 0, "BT 960-burst sim: 0 underruns");
+    expect(asrc.isPrimed(), "BT 960-burst sim: remains primed");
+    expect(std::fabs(meanFill - static_cast<double>(kTargetFill)) < 80.0, "BT 960-burst sim: locked near target");
+    expect(spec.sinadDb > 75.0, "BT 960-burst sim: SINAD > 75 dB");
+}
+
 } // namespace
 
 int main() {
     testAsrc60sTonexTo48k();
     testAsrc60sTonexTo44103();
     testAsrc60sLowLatency1024Ring();
+    testAsrc60sBluetoothLargeBurst960();
     testAsrcDownsample48kTo44100();
     testAsrcBoundsNanAndUnderrunRecovery();
     testUac2MixerMathAndRangeParsing();

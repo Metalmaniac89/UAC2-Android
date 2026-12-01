@@ -335,4 +335,39 @@ class Milestone3SdkTest {
         assertTrue(parsed.capture.softwareFallback)
         assertEquals(6.0f, parsed.capture.maxDb, 1e-4f)
     }
+
+    @Test
+    fun backingMixRingWrapAroundNonFiniteGainAndDbConversion() {
+        val ring = BackingMixRing(capacityFrames = 8, channels = 2)
+        // Write 12 frames into capacity-8 ring -> oldest 4 overwritten, keeping frames 4..11
+        val src = FloatArray(12 * 2) { idx -> ((idx / 2) + 1) * 0.05f }
+        ring.write(src, 12, 2)
+        assertEquals(8, ring.availableFrames())
+
+        // Trim tail across wrap boundary to last 3 frames (frames 9, 10, 11 -> 0.50, 0.55, 0.60)
+        ring.trimToTail(3)
+        assertEquals(3, ring.availableFrames())
+
+        val dst = FloatArray(3 * 2) { 0.10f }
+        val mixed = ring.mixInto(dst, 3, 2, backingGain = 1.0f)
+        assertEquals(3, mixed)
+        assertEquals(0.60f, dst[0], 1e-4f)
+        assertEquals(0.65f, dst[2], 1e-4f)
+        assertEquals(0.70f, dst[4], 1e-4f)
+
+        // Non-finite backingGain must be sanitized to 0.0 (leaves guitar audio untouched)
+        ring.write(floatArrayOf(0.5f, -0.5f), 1, 2)
+        val guitarOnly = floatArrayOf(0.25f, -0.25f)
+        ring.mixInto(guitarOnly, 1, 2, backingGain = Float.NaN)
+        assertEquals(0.25f, guitarOnly[0], 1e-6f)
+        assertEquals(-0.25f, guitarOnly[1], 1e-6f)
+
+        // dbToLinearGain edge cases
+        assertEquals(1.0f, TonexUac2Client.dbToLinearGain(0.0f, false), 1e-5f)
+        assertEquals(0.0f, TonexUac2Client.dbToLinearGain(0.0f, true), 1e-6f)
+        assertEquals(0.0f, TonexUac2Client.dbToLinearGain(Float.NaN, false), 1e-6f)
+        assertEquals(0.0f, TonexUac2Client.dbToLinearGain(-96.0f, false), 1e-6f)
+        assertEquals(0.501187f, TonexUac2Client.dbToLinearGain(-6.0f, false), 1e-3f)
+        assertEquals(1.995262f, TonexUac2Client.dbToLinearGain(6.0f, false), 1e-3f)
+    }
 }

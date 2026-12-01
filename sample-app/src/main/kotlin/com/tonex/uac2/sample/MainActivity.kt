@@ -141,6 +141,13 @@ class MainActivity : AppCompatActivity() {
         updateUiButtons()
     }
 
+    override fun onStart() {
+        super.onStart()
+        loopPlaybackEnabled = binding.swLoopWav.isChecked
+        client.setLoopPlayback(loopPlaybackEnabled)
+        client.setMixBackingTrackIntoRecording(binding.swMixBackingIntoWav.isChecked)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -233,7 +240,8 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 isDraggingCaptureVol = false
                 val ch = lastMixerInfo?.capture ?: return
-                val db = progressToDb(seekBar?.progress ?: 1000, ch)
+                val db = progressToDb(seekBar?.progress ?: binding.sbCaptureVolume.progress, ch)
+                binding.tvCaptureVolLabel.text = formatMixerLabel("Capture", ch, db)
                 lastCaptureVolSentDb = db
                 lifecycleScope.launch { client.setCaptureVolumeDb(db) }
             }
@@ -260,7 +268,8 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
                 isDraggingPlaybackVol = false
                 val ch = lastMixerInfo?.playback ?: return
-                val db = progressToDb(seekBar?.progress ?: 1000, ch)
+                val db = progressToDb(seekBar?.progress ?: binding.sbPlaybackVolume.progress, ch)
+                binding.tvPlaybackVolLabel.text = formatMixerLabel("Playback", ch, db)
                 lastPlaybackVolSentDb = db
                 lifecycleScope.launch { client.setPlaybackVolumeDb(db) }
             }

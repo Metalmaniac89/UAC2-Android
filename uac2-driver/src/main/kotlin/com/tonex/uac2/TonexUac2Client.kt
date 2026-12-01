@@ -95,6 +95,7 @@ class TonexUac2Client(
     private val lifecycleMutex = Mutex()
     private val playbackMutex = Mutex()
     private val recordingMutex = Mutex()
+    private val mixerMutex = Mutex()
 
     private val _attachedDevices = MutableStateFlow<List<Uac2DeviceInfo>>(emptyList())
     val attachedDevices: StateFlow<List<Uac2DeviceInfo>> = _attachedDevices.asStateFlow()
@@ -684,39 +685,49 @@ class TonexUac2Client(
         }
     }
 
-    suspend fun refreshHardwareMixer(): Uac2HardwareMixerInfo? = withContext(Dispatchers.IO) {
-        val session = activeSession ?: return@withContext null
-        val info = session.getHardwareMixerInfo()
-        _hardwareMixer.value = info
-        info
+    suspend fun refreshHardwareMixer(): Uac2HardwareMixerInfo? = mixerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val session = activeSession ?: return@withContext null
+            val info = session.getHardwareMixerInfo()
+            _hardwareMixer.value = info
+            info
+        }
     }
 
-    suspend fun setCaptureMute(muted: Boolean): Boolean = withContext(Dispatchers.IO) {
-        val session = activeSession ?: return@withContext false
-        val ok = session.setCaptureMute(muted)
-        if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
-        ok
+    suspend fun setCaptureMute(muted: Boolean): Boolean = mixerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val session = activeSession ?: return@withContext false
+            val ok = session.setCaptureMute(muted)
+            if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
+            ok
+        }
     }
 
-    suspend fun setCaptureVolumeDb(db: Float): Boolean = withContext(Dispatchers.IO) {
-        val session = activeSession ?: return@withContext false
-        val ok = session.setCaptureVolumeDb(db)
-        if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
-        ok
+    suspend fun setCaptureVolumeDb(db: Float): Boolean = mixerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val session = activeSession ?: return@withContext false
+            val ok = session.setCaptureVolumeDb(db)
+            if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
+            ok
+        }
     }
 
-    suspend fun setPlaybackMute(muted: Boolean): Boolean = withContext(Dispatchers.IO) {
-        val session = activeSession ?: return@withContext false
-        val ok = session.setPlaybackMute(muted)
-        if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
-        ok
+    suspend fun setPlaybackMute(muted: Boolean): Boolean = mixerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val session = activeSession ?: return@withContext false
+            val ok = session.setPlaybackMute(muted)
+            if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
+            ok
+        }
     }
 
-    suspend fun setPlaybackVolumeDb(db: Float): Boolean = withContext(Dispatchers.IO) {
-        val session = activeSession ?: return@withContext false
-        val ok = session.setPlaybackVolumeDb(db)
-        if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
-        ok
+    suspend fun setPlaybackVolumeDb(db: Float): Boolean = mixerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val session = activeSession ?: return@withContext false
+            val ok = session.setPlaybackVolumeDb(db)
+            if (ok) _hardwareMixer.value = session.getHardwareMixerInfo()
+            ok
+        }
     }
 
     override fun close() {
@@ -779,6 +790,7 @@ class TonexUac2Client(
         val meterAcc = AudioLevelMeter.StereoAccumulator()
 
         var monitorThruPrimed = false
+        var wasMixingBacking = false
         var wavWriter: WavFileWriter? = null
         var activeWavFormat = WavFormat.PCM_24
         var targetRecordFrames: Long? = null
@@ -847,6 +859,7 @@ class TonexUac2Client(
                             // mixed backing audio aligns with what the guitarist hears in headphones.
                             val pbQueued = session.getStats(statsScratch)?.playbackRingAvailable ?: 0
                             backingMixRing.trimToTail(pbQueued)
+                            wasMixingBacking = mixBackingTrackIntoRecording.get()
                         }.onFailure { err ->
                             Log.e(TAG, "Failed to open WavFileWriter", err)
                             recordingRequested.set(false)
@@ -921,13 +934,24 @@ class TonexUac2Client(
                         }
                         var writeErr: Throwable? = null
                         if (toWrite > 0) {
-                            val recordBuf = if (mixBackingTrackIntoRecording.get() &&
-                                backingMixRing.availableFrames() > 0
-                            ) {
+                            val mixNow = mixBackingTrackIntoRecording.get()
+                            if (mixNow && !wasMixingBacking) {
+                                // Re-align cursor when toggled ON mid-recording so we never mix stale history.
+                                val pbQueued = session.getStats(statsScratch)?.playbackRingAvailable ?: 0
+                                backingMixRing.trimToTail(pbQueued)
+                            }
+                            wasMixingBacking = mixNow
+
+                            val recordBuf = if (mixNow && backingMixRing.availableFrames() > 0) {
                                 System.arraycopy(sampleBuf, 0, mixRecordBuf, 0, toWrite * channels)
                                 val pbMixer = _hardwareMixer.value?.playback
-                                val backingGain = if (pbMixer != null && pbMixer.softwareFallback) {
-                                    dbToLinearGain(pbMixer.currentDb, pbMixer.muted)
+                                val backingGain = if (pbMixer != null && pbMixer.available) {
+                                    val effectiveDb = if (pbMixer.volumeReadable || pbMixer.softwareFallback) {
+                                        pbMixer.currentDb
+                                    } else {
+                                        0.0f
+                                    }
+                                    dbToLinearGain(effectiveDb, pbMixer.muted)
                                 } else {
                                     1.0f
                                 }
@@ -947,8 +971,11 @@ class TonexUac2Client(
                         if (writeErr != null || reachedLimit || !recordingRequested.get()) {
                             recordingRequested.set(false)
                             wavWriter = null
+                            wasMixingBacking = false
                             finalizeWriter(writer, activeWavFormat, autoCompleted = reachedLimit && writeErr == null, writeErr = writeErr)
                         }
+                    } else {
+                        wasMixingBacking = false
                     }
 
                     if (got < pollMaxFrames) break
@@ -958,6 +985,7 @@ class TonexUac2Client(
                 val currentWriter = wavWriter
                 if (currentWriter != null && !recordingRequested.get()) {
                     wavWriter = null
+                    wasMixingBacking = false
                     finalizeWriter(currentWriter, activeWavFormat, autoCompleted = false)
                 } else if (currentWriter != null) {
                     val elapsed = currentWriter.framesWritten.toDouble() / sampleRateHz.toDouble()
@@ -1016,39 +1044,42 @@ class TonexUac2Client(
         val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
         var finishedCleanly = false
 
-        while (currentCoroutineContext().isActive && session.isOpen) {
-            val stats = session.getStats(statsScratch)
-            if (stats != null && (stats.disconnected || !stats.running)) break
+        try {
+            while (currentCoroutineContext().isActive && session.isOpen) {
+                val stats = session.getStats(statsScratch)
+                if (stats != null && (stats.disconnected || !stats.running)) break
 
-            val queued = stats?.playbackRingAvailable ?: 0
-            if (queued >= PLAYBACK_TARGET_CUSHION_FRAMES) {
-                delay(PLAYBACK_FEED_POLL_MS)
-                continue
-            }
-
-            val got = source.readFrames(buf, PLAYBACK_CHUNK_FRAMES)
-            if (got <= 0) {
-                if (loopPlaybackFlag.get()) {
-                    source.rewind()
+                val queued = stats?.playbackRingAvailable ?: 0
+                if (queued >= PLAYBACK_TARGET_CUSHION_FRAMES) {
+                    delay(PLAYBACK_FEED_POLL_MS)
                     continue
                 }
-                finishedCleanly = true
-                break
+
+                val got = source.readFrames(buf, PLAYBACK_CHUNK_FRAMES)
+                if (got <= 0) {
+                    if (loopPlaybackFlag.get()) {
+                        source.rewind()
+                        continue
+                    }
+                    finishedCleanly = true
+                    break
+                }
+
+                if (!pushAllFrames(session, buf, got)) break
+                backingMixRing.write(buf, got, channels)
             }
 
-            if (!pushAllFrames(session, buf, got)) break
-            backingMixRing.write(buf, got, channels)
-        }
-
-        if (finishedCleanly) {
-            session.finishPlayback()
-            while (currentCoroutineContext().isActive && session.isOpen) {
-                val stats = session.getStats(statsScratch) ?: break
-                if (stats.disconnected || !stats.running || stats.playbackRingAvailable <= 0) break
-                delay(PLAYBACK_FEED_POLL_MS)
+            if (finishedCleanly) {
+                session.finishPlayback()
+                while (currentCoroutineContext().isActive && session.isOpen) {
+                    val stats = session.getStats(statsScratch) ?: break
+                    if (stats.disconnected || !stats.running || stats.playbackRingAvailable <= 0) break
+                    delay(PLAYBACK_FEED_POLL_MS)
+                }
             }
+        } finally {
+            backingMixRing.clear()
         }
-        backingMixRing.clear()
     }
 
     private suspend fun streamTestToneToUsb(
@@ -1145,6 +1176,11 @@ internal class BackingMixRing(
     private val capacityFrames: Int = 16384,
     private val channels: Int = 2,
 ) {
+    init {
+        require(capacityFrames > 0) { "capacityFrames must be positive" }
+        require(channels > 0) { "channels must be positive" }
+    }
+
     private val buf = FloatArray(capacityFrames * channels)
     private var readIdx = 0L
     private var writeIdx = 0L
@@ -1189,6 +1225,7 @@ internal class BackingMixRing(
     @Synchronized
     fun mixInto(dst: FloatArray, frameCount: Int, dstChannels: Int, backingGain: Float = 1.0f): Int {
         if (frameCount <= 0 || dstChannels <= 0) return 0
+        val safeGain = if (backingGain.isFinite()) backingGain else 0.0f
         val avail = (writeIdx - readIdx).toInt().coerceAtLeast(0)
         val toMix = min(min(frameCount, avail), dst.size / dstChannels)
         for (f in 0 until toMix) {
@@ -1197,7 +1234,7 @@ internal class BackingMixRing(
             val dstBase = f * dstChannels
             for (c in 0 until dstChannels) {
                 val srcCh = if (c < channels) c else (channels - 1)
-                val mixed = dst[dstBase + c] + buf[srcBase + srcCh] * backingGain
+                val mixed = dst[dstBase + c] + buf[srcBase + srcCh] * safeGain
                 dst[dstBase + c] = if (mixed.isFinite()) mixed.coerceIn(-1.0f, 1.0f) else dst[dstBase + c]
             }
             readIdx++
