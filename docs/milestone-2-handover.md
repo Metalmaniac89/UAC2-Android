@@ -1,4 +1,4 @@
-# Handover Prompt — Milestone 2: Live Low-Latency Monitoring, Drift Compensation (ASRC) & Production Driver API (`ToneX-UAC2-Android`)
+# Handover Prompt — Milestone 2: Full-Duplex UAC2 Capture + Playback (`EP 0x03` OUT + `EP 0x83` Feedback) (`ToneX-UAC2-Android`)
 
 Copy and paste the prompt below into a new conversation attached to `Metalmaniac89/ToneX-UAC2-Android` to start **Milestone 2**.
 
@@ -15,56 +15,73 @@ Both Milestone 0 (UAC2 descriptor probe) and Milestone 1 (real-time userspace IS
 - **Samsung Galaxy S23 Ultra (`SM-S918B`, Qualcomm Snapdragon 8 Gen 2)**
 - **Samsung Galaxy Tab S10+ (MediaTek Dimensity 9300+)**
 
-#### Verified Hardware Metrics & Findings from Milestone 1
+#### Verified Hardware Metrics & Wire Topology (327-byte Golden Descriptor)
 - **Build & ELF Hygiene (verified on Linux VM and Windows with spaces in SDK path):**
   - Gradle `8.10.2`, AGP `8.7.3`, Kotlin `2.0.21`, NDK `27.3.13750724`, CMake `3.31.6`, `minSdk=26`, `compileSdk`/`targetSdk=35`, ABIs `arm64-v8a` & `armeabi-v7a`, **0 C/C++ or Kotlin warnings**.
   - Shared `libusb1.0.so` (`v1.0.30.12037`, LGPL-2.1 §6(b) compliant, `HAVE_EVENTFD=1`, `HAVE_TIMERFD=1`, `HAVE_PTHREAD_CONDATTR_SETCLOCK=1`).
-  - `libuac2_driver.so` exports strictly the 6 `Java_com_tonex_uac2_NativeUac2Bridge_*` symbols (`-Wl,--exclude-libs,ALL`), keeps `--driver-mode=g++`, and all `LOAD` segments in both `.so` files are `0x4000` (16 KB) aligned.
-- **Live ISO IN Streaming Performance (S23 Ultra & Tab S10+):**
-  - Startup latency: `~18–22 ms` (`AC=2`, `AS_IN=3 alt=1`, `EP=0x84`, `56 B`, `2ch S32_LE` 24-in-32 MSB, `Clock=7` verified `44100 Hz` & `clockValid=1`, `FU=2` unmuted + `0 dB`, `12/12 URBs × 32 HS microframes`, `ring=16384` frames).
-  - RT thread priority: `setpriority(PRIO_PROCESS, 0, -19)` (`nice=-19`) succeeded directly on unrooted Android.
-  - 60 s & 40 s soak tests: `2,595,672` frames (`470,880` pkts) and `1,760,435` frames (`319,360` pkts) at **`44,099.08 Hz`** measured crystal rate with **`0` packet errors** and **`0` XRUNs**.
-  - All recorded WAVs verified bit-clean (`1,764,044 B` for exact 10.0000 s @ 44.1 kHz stereo 16-bit PCM, `0` clips, `0` dropouts, smooth TONEX noise-gate silences).
-  - Rapid 3× Start/Stop stress, mid-recording USB cable yank + immediate replug, and FD hygiene (`4` open FDs baseline, `0` leaked `/dev/bus/usb` FDs) all passed with `0` crashes/ANRs.
-  - Confirmed Linux `snd-usb-audio` re-attaches via AC interface `2` first (auto-claiming AS IN `3`).
-  - Leave CDC-ACM (`0`, `1`) and Playback (`4`) untouched unless explicitly implementing UAC2 playback.
+  - `libuac2_driver.so` exports strictly `Java_com_tonex_uac2_*` (`-Wl,--exclude-libs,ALL`), keeps `--driver-mode=g++`, and all `LOAD` segments in both `.so` files are `0x4000` (16 KB) aligned.
+- **Verified TONEX Plug Full-Duplex Topology (all sharing Clock Source `7` @ `44,100 Hz`):**
+  - **CDC-ACM (leave untouched):** Interfaces `0` & `1`.
+  - **Audio Control:** Interface `2` (`alt 0`), Clock Source `7` (`bmAttributes=0x03`, `bmControls=0x07`, `44100 Hz` verified, `clockValid=1`).
+  - **Audio Streaming IN (Capture — verified in M1):**
+    - Interface `3`, `alt 0` (0 EPs) / `alt 1` (1 EP): PCM Type I, **2 ch**, **`bSubslotSize = 4`**, **`bBitResolution = 24`** (MSB-aligned `S32_LE`), **EP `0x84` IN** (Isochronous Asynchronous, `bmAttributes=0x05`), **`wMaxPacketSize = 56`**, **`bInterval = 1`** (125 µs HS microframe).
+    - Topology: `IT 1 (0x0201 Mic)` → `FU 2 (chControls=[0x0f, 0x0f, 0x0f])` → `OT 3 (0x0101 USB Streaming)`.
+  - **Audio Streaming OUT (Playback — target for Milestone 2):**
+    - Interface `4`, `alt 0` (0 EPs) / `alt 1` (2 EPs): PCM Type I, **2 ch**, **`bSubslotSize = 4`**, **`bBitResolution = 24`** (MSB-aligned `S32_LE`), **EP `0x03` OUT** (Isochronous Asynchronous, `bmAttributes=0x05`), **`wMaxPacketSize = 56`**, **`bInterval = 1`** (125 µs HS microframe).
+    - **Explicit Feedback Endpoint:** **EP `0x83` IN** (Isochronous Feedback, `bmAttributes=0x11`, **`wMaxPacketSize = 4`**, **`bInterval = 4`** → every 8 microframes / 1 ms, UAC2 HS 16.16 fixed-point frames-per-microframe feedback value).
+    - Topology: `IT 4 (0x0101 USB Streaming)` → `FU 5 (chControls=[0x0f, 0x0f, 0x0f])` → `OT 6 (0x0301 Speaker/Headphones)`.
+- **Verified Milestone 1 Hardware Performance:**
+  - Startup latency `~18–22 ms`; RT event thread `nice=-19` succeeded on unrooted Android.
+  - 60 s & 40 s soaks: **`44,099.08 Hz`** measured crystal rate, **`0` packet errors**, **`0` XRUNs**, `0` leaked `/dev/bus/usb` FDs.
+  - Confirmed Linux `snd-usb-audio` re-attaches via AC interface `2` first (auto-claiming sibling AS interfaces `3` & `4`).
 
 ---
 
-### 2. Milestone 2 Goal — Low-Latency Live Monitoring, Clock-Drift Compensation (ASRC) & Production `:uac2-driver` SDK
+### 2. Milestone 2 Goal — Full-Duplex Userspace UAC2 Capture + Playback (Zero Unplugging!)
 
-Build the **native real-time audio output & clock-domain bridge** so guitar audio captured from the TONEX Plug can be monitored live (through phone speaker/Bluetooth/wired headphones or native audio sink) and consumed cleanly by downstream Android apps (tuner, looper, DAW, recorder) without drift, clicks, or background drops.
+Extend the userspace UAC2 driver so the **TONEX Plug functions simultaneously as BOTH capture AND playback device** (recording guitar on `EP 0x84` while playing back WAVs, test tones, or backing tracks directly to the TONEX Plug's headphone output on `EP 0x03` — with **no USB cable unplugging ever required**), plus explicit output-device routing when playing back to the phone/tablet speaker.
 
 #### Core Deliverables
 
-1. **Pure C++17 Clock-Drift Estimator & Adaptive Resampler (ASRC) in `uac2_core`:**
-   - The TONEX Plug runs on its own asynchronous crystal (`~44,099.08 Hz` measured), whereas Android's AAudio/Oboe output sink runs on the phone's internal audio clock (typically `48,000 Hz`, with slight ppm drift relative to the TONEX crystal).
-   - Implement a pure C++17, zero-allocation **PI controller / ring-fill servo + fractional-delay interpolator** (4-point cubic Hermite or windowed-sinc resampler, `44,100 Hz` ↔ `48,000 Hz` plus `±2000 ppm` live drift tracking) inside `uac2_core`:
-     - Target ring buffer steady-state fill (e.g., ~10–15 ms target latency, configurable).
-     - Smoothly adjusts resampling ratio (`ratio = (inRate / outRate) * (1 + servoCorrection)`) with bounded slew rate so pitch shift is completely inaudible (`< 0.5 cents`).
-     - Zero heap allocations, zero locks in `process()` — 100% real-time safe.
-   - Add host `ctest` unit tests simulating `44,099 Hz → 48,000 Hz` and `+500 ppm` / `-500 ppm` clock drift over 60 simulated seconds, verifying steady-state ring fill convergence, `0` underruns/overruns, and SNR/THD of a 1 kHz sine tone (`> 80 dB` SNR).
+1. **Extend Descriptor Parser (`uac2_descriptors.{h,cpp}` in `uac2_core`):**
+   - Add `Uac2PlaybackPath` resolution alongside `Uac2CapturePath` in `Uac2ParsedConfig`:
+     - Resolve AS OUT interface (`4`, `alt 1`), data endpoint (`EP 0x03` OUT, Async, `wMaxPacketSize=56`, `bInterval=1`), optional explicit feedback endpoint (`EP 0x83` IN, `usageType == 0x01` Feedback, `wMaxPacketSize=4`, `bInterval=4`), PCM format (`2 ch`, `subslot=4`, `24-bit`), and AC topology (`IT 4` → `FU 5` → `OT 6`, Clock Source `7`).
+   - Expose `playbackPaths` in probe JSON (`toJson`) and Kotlin `Uac2ProbeReport`.
+   - Add host `ctest` assertions against the exact 327-byte S23 Ultra / Tab S10+ hardware fixture verifying `playbackPaths.size() == 1`, `EP 0x03`, feedback `EP 0x83`, `FU 5`, `Clock 7`.
 
-2. **Native Low-Latency Live Monitor Sink (AAudio / Oboe in `:uac2-driver`):**
-   - Integrate Android **AAudio** (`libaaudio.so`, available natively at `minSdk=26` — zero third-party dependency!) or vendored Oboe directly in C++ (`uac2_monitor.{h,cpp}`) pulling from `SpscAudioRingBuffer` via the ASRC in the AAudio RT callback (`AAUDIO_PERFORMANCE_MODE_LOW_LATENCY`, `AAUDIO_SHARING_MODE_EXCLUSIVE` with `SHARED` fallback):
-     - **Important Android routing detail:** Because the TONEX Plug is plugged into USB-C, Android may try to route default media/AAudio output to the TONEX USB audio playback device (`iface 4`). Allow choosing explicit output device ID (e.g., phone speaker, wired headset, Bluetooth A2DP, or default via `AudioManager.getDevices(GET_DEVICES_OUTPUTS)` -> `AAudioStreamBuilder_setDeviceId()`), and avoid deadlocking/conflicting with USB interfaces!
-     - Keep WAV recording and metering working **simultaneously** with live monitoring (e.g., fan-out / tap ring buffer or dedicated consumer tap so monitor callback never blocks WAV I/O or JNI!).
-     - Handle AAudio `errorCallback` (`AAUDIO_ERROR_DISCONNECTED`, e.g., Bluetooth headset connect/disconnect or USB hot-unplug) cleanly with automatic restart or graceful stop.
-   - Expose clean start/stop/volume/latency/XRUN telemetry for live monitoring through `NativeUac2Bridge` (still exporting ONLY `Java_com_tonex_uac2_*`).
+2. **Pure C++17 PCM Encoder & UAC2 16.16 Feedback Pacer (`uac2_core`):**
+   - Add `pcm_encoder.{h,cpp}` (inverse of `pcm_decoder`) encoding normalized `float32` stereo frames into MSB-aligned 24-in-32 `S32_LE` (plus `S24_3LE` and `S16_LE`) with zero allocations, NaN/Inf clamping, and exact scaling.
+   - Add `uac2_feedback_pacer.{h,cpp}` implementing UAC2 High-Speed **16.16 fixed-point feedback parsing** and fractional-accumulator packet sizing:
+     - Parses 4-byte LE feedback from `EP 0x83` (`samplesPerMicroframe = rawU32 / 65536.0`, e.g. `44100 / 8000 = 5.5125` → `0x00058333`), sanity-clamps within `±5%` of nominal rate (ignoring invalid/0 feedback), and falls back cleanly to nominal rate (`44100 / 8000`) or IN-locked pacing if feedback packets are absent.
+     - Accumulates fractional frames per microframe to emit exact whole frames (`5` or `6`, clamped to `maxPacketBytes / frameBytes`) per HS microframe so `EP 0x03` never overflows or starves the TONEX Plug DAC!
+   - Add thorough host `ctest` unit tests for `pcm_encoder` (round-trip with `pcm_decoder` across `S32_LE`/`S24_3LE`/`S16_LE`) and `uac2_feedback_pacer` (exact 16.16 decoding, fractional cadence averaging `44,100.00 Hz` and `44,099.08 Hz`, out-of-range feedback rejection, clamping to `wMaxPacketSize=56`).
 
-3. **Production `:uac2-driver` Android Service & Lifecycle Hardening:**
-   - Add an optional `ForegroundService` (`foregroundServiceType="connectedDevice|mediaPlayback"` or `microphone` as appropriate for Android 14/15) helper or sample integration so capture + monitoring continues smoothly with screen off / app backgrounded without Android throttling USB or audio threads.
-   - Add high-level Kotlin `Flow` / callback streaming API (`Uac2AudioCaptureClient`) alongside the low-level `Uac2CaptureSession` pull API, plus clean `AudioFocus` & `ACTION_AUDIO_BECOMING_NOISY` handling.
-   - Support **24-bit PCM WAV** option toggle in `:sample-app` alongside the default 16-bit PCM WAV (preserving full 24-bit dynamic range from TONEX Plug `S32_LE` 24-in-32 capture!).
+3. **Full-Duplex Async ISO IN + ISO OUT + Feedback Engine (`uac2_capture.{h,cpp}` / `uac2_duplex`):**
+   - Optional playback enable flag in `Uac2CaptureConfig` (`enablePlayback: Boolean = true`, default on for full-duplex when `playbackPaths` exists).
+   - Startup additions (only claiming `acInterface=2`, `asInInterface=3`, and `asOutInterface=4`; still leaving CDC-ACM `0` & `1` untouched):
+     - Detach & claim `asOutInterface` (`4`), set `alt 0`.
+     - If `playbackPath.featureUnitId != 0` (`FU 5`): best-effort unmute & set `0 dB` volume (same pattern as `FU 2`).
+     - Activate `SET_INTERFACE(asOutInterface, activeAltSetting)` (`alt 1`).
+   - Single RT USB event thread (`uac2-iso-in/out`, `nice=-19`) running **three** lock-free async URB pools concurrently:
+     - **ISO IN pool (`EP 0x84`):** existing 12 URBs × 32 microframes → decodes into capture `SpscAudioRingBuffer`.
+     - **ISO OUT pool (`EP 0x03`):** 12 URBs × 32 microframes ← pulls from playback `SpscAudioRingBuffer` (`16384` frames), encodes via `pcm_encoder` using packet lengths computed by `uac2_feedback_pacer`, fills silence (`0x00`) cleanly on playback underrun (counting `playbackUnderruns` atomically — never stalls USB!).
+     - **ISO Feedback IN pool (`EP 0x83`, when present):** 4 URBs × 4 packets (`4 B` each, `bInterval=4`) feeding atomic 16.16 rate updates to the OUT pacer.
+   - **Zero-allocation RT callbacks** on all 3 pools; safe cancel/drain of all pools on stop or `LIBUSB_TRANSFER_NO_DEVICE` hot-unplug; restore `alt 0` on both `iface 3` & `iface 4`, release interfaces, re-attach `acInterface` (`2`) first (auto-reclaiming `3` & `4`).
+   - Add zero-allocation JNI push API on `NativeUac2Bridge`:
+     - `nativeWritePlaybackSamples(sessionHandle, floatBuffer, offsetFloats, numFrames): Int`
+     - Extend `nativeGetCaptureStats` with playback telemetry (`playbackFramesWritten`, `playbackUnderruns`, `playbackRingAvailable`, `feedbackRateHz`, `playbackEnabled`).
 
-4. **`:sample-app` Milestone 2 UI Additions:**
-   - **Live Monitor toggle** (`Monitor ON / OFF`) + **Output Device picker** (Phone Speaker / Wired / Bluetooth / Auto) + **Monitor Gain slider**.
-   - **Monitor Telemetry:** AAudio sample rate, burst size, sharing mode (`EXCLUSIVE`/`SHARED`), estimated round-trip latency (ms), live ASRC drift ratio (ppm), and AAudio XRUN count.
-   - **WAV Format selector** (`16-bit PCM` / `24-bit PCM`) and optional **Background Capture (Foreground Service)** toggle.
+4. **Zero-Unplug WAV Playback (TONEX Plug + Phone Speaker Routing) in `:sample-app`:**
+   - **Play Last WAV → TONEX Plug (via Userspace ISO OUT):**
+     - When capture/full-duplex session is active (TONEX Plug plugged in), **Play Last WAV** streams the recorded WAV file directly into `session.writePlaybackSamples(...)` so you hear your recorded guitar **through the TONEX Plug's headphones while still capturing** — zero unplugging!
+     - Add a **Test Tone (440 Hz)** or **Loopback / Monitor Thru** button (optional toggle feeding capture frames back into playback ring with configurable gain) to verify full-duplex playback immediately even before recording a WAV!
+   - **Play Last WAV → Phone/Tablet Speaker (without unplugging):**
+     - When playing via Android `MediaPlayer` (e.g., session stopped, or user picks "Phone Speaker" output toggle), explicitly call `mediaPlayer.setPreferredDevice(builtInSpeaker)` via `AudioManager.getDevices(GET_DEVICES_OUTPUTS)` so Android never routes playback into the detached USB audio device!
+   - **24-bit PCM WAV option** toggle alongside 16-bit PCM WAV (reusing existing `WavFormat.PCM_24` in `WavFileWriter.kt`).
 
 5. **Unit Tests & Build Hygiene:**
-   - Host `ctest` suite covering ASRC tone fidelity (SNR), clock-drift convergence (`±500 ppm`), and tap/fan-out ring buffer behavior.
-   - Preserve 0 compiler warnings, strict `Java_com_tonex_uac2_*` dynamic exports (`-Wl,--exclude-libs,ALL`), `0x4000` (16 KB) ELF alignment on both `arm64-v8a` & `armeabi-v7a`, shared `libusb1.0.so`, and Windows `--driver-mode=g++`.
+   - Host `ctest` covering `Uac2PlaybackPath` + `EP 0x83` parsing on the 327-byte S23 Ultra / Tab S10+ fixture, `pcm_encoder` round-trip, and `uac2_feedback_pacer` 16.16 precision.
+   - Keep 0 compiler warnings, strict `Java_com_tonex_uac2_*` dynamic exports, `0x4000` (16 KB) ELF alignment on both `arm64-v8a` & `armeabi-v7a`, shared `libusb1.0.so`, and Windows `--driver-mode=g++`.
 
 ---
 
@@ -72,10 +89,14 @@ Build the **native real-time audio output & clock-domain bridge** so guitar audi
 
 1. Host `ctest` + `./gradlew :uac2-driver:testDebugUnitTest :uac2-driver:assembleDebug :sample-app:assembleDebug` pass with 0 warnings/errors and 16 KB alignment intact.
 2. On **S23 Ultra (`SM-S918B`)** AND **Tab S10+ (MediaTek)** with TONEX Plug (`1963:00d5`):
-   - Live monitoring plays audible, low-latency guitar tone through selected Android output (speaker/headphones) for **5+ continuous minutes** with **0 USB XRUNs**, **0 AAudio XRUNs**, and stable ASRC ppm tracking (no periodic clicks or drift buildup).
-   - Simultaneous **Live Monitor + 10s WAV Recording** (16-bit and 24-bit) works cleanly without glitches.
-   - Screen-off / backgrounded capture via Foreground Service continues uninterrupted.
-   - Hot-unplugging the TONEX Plug or disconnecting headphones mid-monitoring recovers cleanly with `0` crashes, ANRs, or FD leaks.
+   - **Zero-unplug workflow:** Plug in TONEX Plug once → Start Full-Duplex → Record 10s WAV → tap **Play Last WAV** → hear clean recorded guitar through the **TONEX Plug's headphones** (and optionally switch to **Phone Speaker** without unplugging!).
+   - **Simultaneous full-duplex soak (60 s+):** Stream 440 Hz tone or looping WAV OUT on `EP 0x03` while simultaneously recording guitar IN on `EP 0x84` with **`0` capture XRUNs**, **`0` playback underruns** (during active playback), steady feedback rate (`~44,099 Hz`), and clean audio in both directions (no clicks, no drift, no pitch shift).
+   - Mid-duplex USB cable yank recovers with `0` crashes/ANRs/FD leaks and immediate replug succeeds.
 
-Start by presenting a brief Milestone 2 technical design (ASRC algorithm & servo math, dual-consumer tap architecture for monitor + WAV/meter, AAudio device routing, and `:sample-app` controls) and then implement and verify it!
+---
+
+### Roadmap Note — Milestone 3 (Next After Full-Duplex)
+Once full-duplex TONEX Plug I/O is hardware-verified in Milestone 2, **Milestone 3** will add cross-clock-domain **ASRC + Android AAudio/Oboe output** (for live low-latency monitoring to phone speaker / Bluetooth / wired headsets while capturing), **Foreground Service** background capture, and a high-level Kotlin `Flow` SDK API for embedding `:uac2-driver` into downstream guitar/DAW apps.
+
+Start by presenting a brief Milestone 2 technical design (`Uac2PlaybackPath`, `pcm_encoder`, `uac2_feedback_pacer`, tri-pool async URB architecture, JNI write API, and `:sample-app` zero-unplug playback controls) and then implement and verify it!
 ```
