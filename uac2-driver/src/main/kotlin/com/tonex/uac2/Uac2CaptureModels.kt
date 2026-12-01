@@ -3,21 +3,25 @@ package com.tonex.uac2
 import org.json.JSONObject
 
 /**
- * Tuning parameters for native pipelined async UAC2 ISO IN capture.
+ * Tuning parameters for native pipelined async UAC2 ISO IN/OUT full-duplex streaming.
  */
 data class Uac2CaptureConfig(
     /** Desired sample rate in Hz (0 = auto-negotiate from device GET_RANGE / GET_CUR). */
     val requestedSampleRateHz: Int = 44100,
-    /** Number of concurrent in-flight libusb ISO transfers (clamped natively to 4..32). */
+    /** Number of concurrent in-flight libusb ISO transfers per direction (clamped natively to 4..32). */
     val numUrbs: Int = 12,
     /** ISO microframes/frames per URB (0 = auto: 32 for High/Super-Speed = 4 ms/URB, 8 for Full-Speed). */
     val packetsPerUrb: Int = 0,
-    /** SPSC float32 ring buffer capacity in frames (rounded natively to power of two; 16384 ≈ 371 ms @ 44.1 kHz). */
+    /** Capture SPSC float32 ring buffer capacity in frames (rounded natively to power of two; 16384 ≈ 371 ms @ 44.1 kHz). */
     val ringCapacityFrames: Int = 16384,
+    /** Enable full-duplex ISO OUT + explicit feedback playback when the device exposes a playback path. */
+    val enablePlayback: Boolean = true,
+    /** Playback SPSC float32 ring buffer capacity in frames (rounded natively to power of two; 16384 ≈ 371 ms @ 44.1 kHz). */
+    val playbackRingCapacityFrames: Int = 16384,
 )
 
 /**
- * Negotiated UAC2 capture stream metadata returned by native capture startup.
+ * Negotiated UAC2 full-duplex stream metadata returned by native capture/duplex startup.
  */
 data class Uac2CaptureStartResult(
     val ok: Boolean,
@@ -39,10 +43,33 @@ data class Uac2CaptureStartResult(
     val clockValid: Boolean,
     val pcmFormat: String,
     val usbSpeed: String,
+    val playbackEnabled: Boolean = false,
+    val asOutInterface: Int = 0,
+    val playbackAltSetting: Int = 0,
+    val playbackEndpointAddress: String = "0x00",
+    val playbackPacketSizeBytes: Int = 0,
+    val playbackChannels: Int = 0,
+    val playbackSubslotSize: Int = 0,
+    val playbackBitResolution: Int = 0,
+    val playbackRingCapacityFrames: Int = 0,
+    val playbackPcmFormat: String = "UNKNOWN",
+    val hasFeedbackEndpoint: Boolean = false,
+    val feedbackEndpointAddress: String = "0x00",
+    val feedbackPacketSizeBytes: Int = 0,
+    val feedbackInterval: Int = 0,
 ) {
-    fun formatSummary(): String =
-        "$sampleRateHz Hz • ${channels}ch • $pcmFormat (${bitResolution}-in-${subslotSize * 8}) • " +
-            "EP $endpointAddress ($packetSizeBytes B) • ${numUrbs}×${packetsPerUrb} URBs"
+    fun formatSummary(): String = buildString {
+        append("$sampleRateHz Hz • ${channels}ch • $pcmFormat (${bitResolution}-in-${subslotSize * 8}) • ")
+        append("IN $endpointAddress ($packetSizeBytes B)")
+        if (playbackEnabled) {
+            append(" + OUT $playbackEndpointAddress ($playbackPacketSizeBytes B")
+            if (hasFeedbackEndpoint) {
+                append(", FB $feedbackEndpointAddress")
+            }
+            append(")")
+        }
+        append(" • ${numUrbs}×${packetsPerUrb} URBs")
+    }
 
     companion object {
         fun fromJson(rawJson: String): Uac2CaptureStartResult {
@@ -67,6 +94,20 @@ data class Uac2CaptureStartResult(
                 clockValid = root.optBoolean("clockValid", false),
                 pcmFormat = root.optString("pcmFormat", "UNKNOWN"),
                 usbSpeed = root.optString("usbSpeed", "UNKNOWN"),
+                playbackEnabled = root.optBoolean("playbackEnabled", false),
+                asOutInterface = root.optInt("asOutInterface", 0),
+                playbackAltSetting = root.optInt("playbackAltSetting", 0),
+                playbackEndpointAddress = root.optString("playbackEndpointAddress", "0x00"),
+                playbackPacketSizeBytes = root.optInt("playbackPacketSizeBytes", 0),
+                playbackChannels = root.optInt("playbackChannels", 0),
+                playbackSubslotSize = root.optInt("playbackSubslotSize", 0),
+                playbackBitResolution = root.optInt("playbackBitResolution", 0),
+                playbackRingCapacityFrames = root.optInt("playbackRingCapacityFrames", 0),
+                playbackPcmFormat = root.optString("playbackPcmFormat", "UNKNOWN"),
+                hasFeedbackEndpoint = root.optBoolean("hasFeedbackEndpoint", false),
+                feedbackEndpointAddress = root.optString("feedbackEndpointAddress", "0x00"),
+                feedbackPacketSizeBytes = root.optInt("feedbackPacketSizeBytes", 0),
+                feedbackInterval = root.optInt("feedbackInterval", 0),
             )
         }
     }
@@ -88,14 +129,24 @@ data class Uac2CaptureStats(
     val running: Boolean,
     val disconnected: Boolean,
     val lastErrorCode: Int,
+    val playbackEnabled: Boolean = false,
+    val playbackFramesWritten: Long = 0L,
+    val playbackUnderruns: Long = 0L,
+    val playbackRingAvailable: Int = 0,
+    val feedbackRateHz: Double = 0.0,
+    val playbackPacketsOk: Long = 0L,
+    val playbackPacketErrors: Long = 0L,
+    val feedbackPacketsOk: Long = 0L,
 ) {
     companion object {
-        const val STATS_ARRAY_SIZE = 12
+        const val LEGACY_STATS_ARRAY_SIZE = 12
+        const val STATS_ARRAY_SIZE = 20
 
         fun fromLongArray(raw: LongArray): Uac2CaptureStats {
-            require(raw.size >= STATS_ARRAY_SIZE) {
-                "Expected stats array of length >= $STATS_ARRAY_SIZE, got ${raw.size}"
+            require(raw.size >= LEGACY_STATS_ARRAY_SIZE) {
+                "Expected stats array of length >= $LEGACY_STATS_ARRAY_SIZE, got ${raw.size}"
             }
+            val hasFullDuplex = raw.size >= STATS_ARRAY_SIZE
             return Uac2CaptureStats(
                 totalFramesCaptured = raw[0],
                 totalPacketsOk = raw[1],
@@ -109,6 +160,14 @@ data class Uac2CaptureStats(
                 running = raw[9] != 0L,
                 disconnected = raw[10] != 0L,
                 lastErrorCode = raw[11].toInt(),
+                playbackEnabled = if (hasFullDuplex) raw[12] != 0L else false,
+                playbackFramesWritten = if (hasFullDuplex) raw[13] else 0L,
+                playbackUnderruns = if (hasFullDuplex) raw[14] else 0L,
+                playbackRingAvailable = if (hasFullDuplex) raw[15].toInt() else 0,
+                feedbackRateHz = if (hasFullDuplex) raw[16].toDouble() / 1000.0 else 0.0,
+                playbackPacketsOk = if (hasFullDuplex) raw[17] else 0L,
+                playbackPacketErrors = if (hasFullDuplex) raw[18] else 0L,
+                feedbackPacketsOk = if (hasFullDuplex) raw[19] else 0L,
             )
         }
     }

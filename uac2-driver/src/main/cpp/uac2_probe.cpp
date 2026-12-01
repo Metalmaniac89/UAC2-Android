@@ -401,9 +401,20 @@ Uac2ProbeResult probeWrappedDevice(
         iface.kernelDriverActive = it->second;
     }
 
-    // Optionally probe the primary capture path's Clock Source.
+    // Optionally probe the primary capture (or playback) path's Clock Source.
     if (!result.config.capturePaths.empty()) {
         const auto& primary = result.config.capturePaths.front();
+        if (primary.resolvedClockSourceId != 0) {
+            queryClockSource(
+                handle,
+                primary.audioControlInterface,
+                primary.resolvedClockSourceId,
+                primary.clockSourceHasValidityControl,
+                allowTemporaryDetachForClockQuery,
+                result.clockQuery);
+        }
+    } else if (!result.config.playbackPaths.empty()) {
+        const auto& primary = result.config.playbackPaths.front();
         if (primary.resolvedClockSourceId != 0) {
             queryClockSource(
                 handle,
@@ -420,11 +431,12 @@ Uac2ProbeResult probeWrappedDevice(
         result.errorMessage = "Configuration descriptor parsed as invalid";
     }
 
-    UAC2_LOGI("Probe complete: ok=%d bytes=%zu interfaces=%zu capturePaths=%zu clockStatus=%s",
+    UAC2_LOGI("Probe complete: ok=%d bytes=%zu interfaces=%zu capturePaths=%zu playbackPaths=%zu clockStatus=%s",
               result.ok ? 1 : 0,
               result.rawConfigBytes.size(),
               result.config.interfaces.size(),
               result.config.capturePaths.size(),
+              result.config.playbackPaths.size(),
               result.clockQuery.status.c_str());
     return result;
 }

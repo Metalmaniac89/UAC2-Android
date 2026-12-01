@@ -46,6 +46,8 @@ object NativeUac2Bridge {
             numUrbs = config.numUrbs,
             packetsPerUrb = config.packetsPerUrb,
             ringCapacityFrames = config.ringCapacityFrames,
+            enablePlayback = config.enablePlayback,
+            playbackRingCapacityFrames = config.playbackRingCapacityFrames,
         )
         return Uac2CaptureStartResult.fromJson(json)
     }
@@ -56,6 +58,13 @@ object NativeUac2Bridge {
         offsetFloats: Int = 0,
         maxFrames: Int,
     ): Int = nativeReadSamples(sessionHandle, outBuffer, offsetFloats, maxFrames)
+
+    fun writePlaybackSamples(
+        sessionHandle: Long,
+        floatBuffer: FloatArray,
+        offsetFloats: Int = 0,
+        numFrames: Int,
+    ): Int = nativeWritePlaybackSamples(sessionHandle, floatBuffer, offsetFloats, numFrames)
 
     fun getCaptureStats(
         sessionHandle: Long,
@@ -90,6 +99,8 @@ object NativeUac2Bridge {
         numUrbs: Int,
         packetsPerUrb: Int,
         ringCapacityFrames: Int,
+        enablePlayback: Boolean,
+        playbackRingCapacityFrames: Int,
     ): String
 
     @JvmStatic
@@ -98,6 +109,14 @@ object NativeUac2Bridge {
         outBuffer: FloatArray,
         offsetFloats: Int,
         maxFrames: Int,
+    ): Int
+
+    @JvmStatic
+    private external fun nativeWritePlaybackSamples(
+        sessionHandle: Long,
+        floatBuffer: FloatArray,
+        offsetFloats: Int,
+        numFrames: Int,
     ): Int
 
     @JvmStatic

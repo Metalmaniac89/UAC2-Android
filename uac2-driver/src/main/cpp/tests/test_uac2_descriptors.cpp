@@ -231,6 +231,31 @@ void testTonexPlugTopology() {
     EXPECT_TRUE(cp.clockSourceProgrammable);
     EXPECT_TRUE(cp.clockSourceHasValidityControl);
     EXPECT_TRUE(cp.warnings.empty());
+
+    EXPECT_EQ(cfg.playbackPaths.size(), 1u);
+    const auto& pp = cfg.playbackPaths.front();
+    EXPECT_EQ(pp.audioControlInterface, 2);
+    EXPECT_EQ(pp.audioStreamingInterface, 4);
+    EXPECT_EQ(pp.activeAltSetting, 1);
+    EXPECT_EQ(pp.endpointAddress, 0x03);
+    EXPECT_EQ(pp.maxPacketSize, 56);
+    EXPECT_EQ(pp.transactionsPerMicroframe, 1);
+    EXPECT_EQ(pp.interval, 1);
+    EXPECT_EQ(pp.syncType, 1);
+    EXPECT_TRUE(pp.hasFeedbackEndpoint);
+    EXPECT_EQ(pp.feedbackEndpointAddress, 0x83);
+    EXPECT_EQ(pp.feedbackMaxPacketSize, 4);
+    EXPECT_EQ(pp.feedbackInterval, 4);
+    EXPECT_EQ(pp.channels, 2);
+    EXPECT_EQ(pp.subslotSize, 4);
+    EXPECT_EQ(pp.bitResolution, 24);
+    EXPECT_EQ(pp.inputTerminalId, 4);
+    EXPECT_EQ(pp.featureUnitId, 5);
+    EXPECT_EQ(pp.outputTerminalId, 6);
+    EXPECT_EQ(pp.resolvedClockSourceId, 7);
+    EXPECT_TRUE(pp.clockSourceProgrammable);
+    EXPECT_TRUE(pp.clockSourceHasValidityControl);
+    EXPECT_TRUE(pp.warnings.empty());
 }
 
 void testMislabeledPlaybackFeedbackEndpointIgnored() {
@@ -338,6 +363,8 @@ void testJsonAsciiSafetyAndRicherFields() {
     EXPECT_TRUE(json.find("\"usageType\":\"Feedback\"") != std::string::npos);
     EXPECT_TRUE(json.find("\"csGeneral\":") != std::string::npos);
     EXPECT_TRUE(json.find("\"address\":\"0x82\"") != std::string::npos);
+    EXPECT_TRUE(json.find("\"playbackPaths\":[") != std::string::npos);
+    EXPECT_TRUE(json.find("\"feedbackEndpointAddress\":\"0x83\"") != std::string::npos);
     EXPECT_TRUE(json.find("\\u00ff\\u0001") != std::string::npos);
 
     // Verify output is 100% pure 7-bit ASCII (safe for JNI NewStringUTF Modified UTF-8)
@@ -414,8 +441,34 @@ void testRealTonexPlugHardwareDescriptor327Bytes() {
     EXPECT_TRUE(cp.clockSourceHasValidityControl);
     EXPECT_TRUE(cp.warnings.empty());
 
-    // Regression: verify exact AC topology (Clock Source 7 & Feature Unit 2 controls)
-    // used by Milestone 1 capture startup on S23 Ultra & Tab S10+.
+    // Milestone 2: verify exact playback path resolved from the 327-byte S23 Ultra / Tab S10+ fixture
+    EXPECT_EQ(cfg.playbackPaths.size(), 1u);
+    const auto& pp = cfg.playbackPaths.front();
+    EXPECT_EQ(pp.audioControlInterface, 2);
+    EXPECT_EQ(pp.audioStreamingInterface, 4);
+    EXPECT_EQ(pp.activeAltSetting, 1);
+    EXPECT_EQ(pp.endpointAddress, 0x03);
+    EXPECT_EQ(pp.maxPacketSize, 56);
+    EXPECT_EQ(pp.transactionsPerMicroframe, 1);
+    EXPECT_EQ(pp.interval, 1);
+    EXPECT_EQ(pp.syncType, 1);
+    EXPECT_TRUE(pp.hasFeedbackEndpoint);
+    EXPECT_EQ(pp.feedbackEndpointAddress, 0x83);
+    EXPECT_EQ(pp.feedbackMaxPacketSize, 4);
+    EXPECT_EQ(pp.feedbackInterval, 4);
+    EXPECT_EQ(pp.channels, 2);
+    EXPECT_EQ(pp.subslotSize, 4);
+    EXPECT_EQ(pp.bitResolution, 24);
+    EXPECT_EQ(pp.inputTerminalId, 4);
+    EXPECT_EQ(pp.featureUnitId, 5);
+    EXPECT_EQ(pp.outputTerminalId, 6);
+    EXPECT_EQ(pp.resolvedClockSourceId, 7);
+    EXPECT_TRUE(pp.clockSourceProgrammable);
+    EXPECT_TRUE(pp.clockSourceHasValidityControl);
+    EXPECT_TRUE(pp.warnings.empty());
+
+    // Regression: verify exact AC topology (Clock Source 7, Feature Unit 2, & Feature Unit 5 controls)
+    // used by Milestone 1/2 startup on S23 Ultra & Tab S10+.
     EXPECT_EQ(cfg.audioControls.size(), 1u);
     const auto& ac = cfg.audioControls.front();
     EXPECT_EQ(ac.interfaceNumber, 2);
@@ -427,6 +480,7 @@ void testRealTonexPlugHardwareDescriptor327Bytes() {
     EXPECT_TRUE(ac.clockSources.front().hasValidityControl());
 
     bool foundFu2 = false;
+    bool foundFu5 = false;
     for (const auto& fu : ac.featureUnits) {
         if (fu.unitId == 2) {
             foundFu2 = true;
@@ -435,13 +489,21 @@ void testRealTonexPlugHardwareDescriptor327Bytes() {
             EXPECT_EQ(fu.channelControls[0], 0x0000000Fu); // Master Mute + Volume R/W
             EXPECT_EQ(fu.channelControls[1], 0x0000000Fu); // Ch1 Mute + Volume R/W
             EXPECT_EQ(fu.channelControls[2], 0x0000000Fu); // Ch2 Mute + Volume R/W
+        } else if (fu.unitId == 5) {
+            foundFu5 = true;
+            EXPECT_EQ(fu.sourceId, 4);
+            EXPECT_EQ(fu.channelControls.size(), 3u);
+            EXPECT_EQ(fu.channelControls[0], 0x0000000Fu); // Master Mute + Volume R/W
+            EXPECT_EQ(fu.channelControls[1], 0x0000000Fu); // Ch1 Mute + Volume R/W
+            EXPECT_EQ(fu.channelControls[2], 0x0000000Fu); // Ch2 Mute + Volume R/W
         }
     }
     EXPECT_TRUE(foundFu2);
+    EXPECT_TRUE(foundFu5);
 
     // Regression: verify concatenated Android UsbDeviceConnection.getRawDescriptors() fallback
     // (18-byte device descriptor with bcdDevice=0x0104 + exact 327-byte Tab S10+/S23U config)
-    // yields the identical parsed configuration and capture path.
+    // yields the identical parsed configuration, capture path, and playback path.
     std::vector<uint8_t> androidBlob = {
         18, kUsbDtDevice, 0x00, 0x02, 0xEF, 0x02, 0x01, 64,
         0x63, 0x19, 0xD5, 0x00, 0x04, 0x01, 1, 2, 3, 1
@@ -461,6 +523,12 @@ void testRealTonexPlugHardwareDescriptor327Bytes() {
     EXPECT_EQ(fallbackCfg.capturePaths.front().endpointAddress, 0x84);
     EXPECT_EQ(fallbackCfg.capturePaths.front().featureUnitId, 2);
     EXPECT_EQ(fallbackCfg.capturePaths.front().resolvedClockSourceId, 7);
+    EXPECT_EQ(fallbackCfg.playbackPaths.size(), 1u);
+    EXPECT_EQ(fallbackCfg.playbackPaths.front().endpointAddress, 0x03);
+    EXPECT_TRUE(fallbackCfg.playbackPaths.front().hasFeedbackEndpoint);
+    EXPECT_EQ(fallbackCfg.playbackPaths.front().feedbackEndpointAddress, 0x83);
+    EXPECT_EQ(fallbackCfg.playbackPaths.front().featureUnitId, 5);
+    EXPECT_EQ(fallbackCfg.playbackPaths.front().resolvedClockSourceId, 7);
 }
 
 } // namespace

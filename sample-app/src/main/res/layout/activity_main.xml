@@ -117,7 +117,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Milestone 1: Live ISO IN Capture, Stereo Meter & WAV Recorder -->
+        <!-- Milestone 2: Full-Duplex UAC2 Capture + Playback & Zero-Unplug WAV Controls -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -133,7 +133,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Live UAC2 ISO IN Capture &amp; WAV Recorder"
+                    android:text="Full-Duplex UAC2 Audio (Capture + Playback)"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
                     android:textStyle="bold" />
 
@@ -242,17 +242,17 @@
                         android:textSize="11sp" />
                 </LinearLayout>
 
-                <!-- Live Telemetry Readout -->
+                <!-- Live Full-Duplex Telemetry Readout -->
                 <TextView
                     android:id="@+id/tvTelemetry"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:fontFamily="monospace"
-                    android:text="Rate: -- frames/s | Frames: 0 | XRUNs: 0\nPkts OK: 0 | Empty: 0 | Err: 0 | Ring: 0%"
+                    android:text="IN: -- fps | Frames: 0 | XRUNs: 0 | PktErr: 0 | Ring: 0%\nOUT: -- | Underrun: 0 | OutRing: 0% | FB: -- Hz | URBs: 0"
                     android:textSize="11sp" />
 
-                <!-- WAV Playback & Share -->
+                <!-- Userspace ISO OUT Test Tone & WAV Playback / Share -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -261,7 +261,7 @@
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnPlayWav"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="8dp"
@@ -270,14 +270,53 @@
                         android:text="@string/play_last_wav" />
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnShareWav"
+                        android:id="@+id/btnTestTone"
                         style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
                         android:layout_weight="1"
+                        android:enabled="false"
+                        android:text="@string/start_tone" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnShareWav"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
                         android:enabled="false"
                         android:text="@string/share_wav" />
                 </LinearLayout>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swMonitorThru"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="false"
+                    android:enabled="false"
+                    android:text="@string/monitor_thru" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swWav24Bit"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/record_24bit_wav" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swLoopWav"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/loop_wav" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swPhoneSpeaker"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/route_phone_speaker" />
 
                 <TextView
                     android:id="@+id/tvWavStatus"

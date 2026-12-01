@@ -272,4 +272,207 @@ class WavFileWriterTest {
             assertEquals(0, bytes[i].toInt() and 0xFF)
         }
     }
+
+    @Test
+    fun fullDuplexModelsAndWavFileReaderRoundTrip16And24Bit() {
+        val duplexJson = """
+            {
+              "ok": true,
+              "errorMessage": "",
+              "sessionHandle": 99,
+              "sampleRateHz": 44100,
+              "channels": 2,
+              "subslotSize": 4,
+              "bitResolution": 24,
+              "acInterface": 2,
+              "asInInterface": 3,
+              "activeAltSetting": 1,
+              "endpointAddress": "0x84",
+              "packetSizeBytes": 56,
+              "numUrbs": 12,
+              "packetsPerUrb": 32,
+              "ringCapacityFrames": 16384,
+              "hasClockValid": true,
+              "clockValid": true,
+              "pcmFormat": "S32_LE",
+              "usbSpeed": "HIGH (480 Mbps)",
+              "playbackEnabled": true,
+              "asOutInterface": 4,
+              "playbackAltSetting": 1,
+              "playbackEndpointAddress": "0x03",
+              "playbackPacketSizeBytes": 56,
+              "playbackChannels": 2,
+              "playbackSubslotSize": 4,
+              "playbackBitResolution": 24,
+              "playbackRingCapacityFrames": 16384,
+              "playbackPcmFormat": "S32_LE",
+              "hasFeedbackEndpoint": true,
+              "feedbackEndpointAddress": "0x83",
+              "feedbackPacketSizeBytes": 4,
+              "feedbackInterval": 4
+            }
+        """.trimIndent()
+
+        val start = Uac2CaptureStartResult.fromJson(duplexJson)
+        assertTrue(start.ok)
+        assertTrue(start.playbackEnabled)
+        assertEquals(4, start.asOutInterface)
+        assertEquals("0x03", start.playbackEndpointAddress)
+        assertEquals(56, start.playbackPacketSizeBytes)
+        assertEquals(2, start.playbackChannels)
+        assertEquals(16384, start.playbackRingCapacityFrames)
+        assertTrue(start.hasFeedbackEndpoint)
+        assertEquals("0x83", start.feedbackEndpointAddress)
+        assertTrue(start.formatSummary().contains("OUT 0x03"))
+        assertTrue(start.formatSummary().contains("FB 0x83"))
+
+        val raw20 = longArrayOf(
+            441000L, 80000L, 0L, 0L, 0L, 0L, 0L, 256L, 28L, 1L, 0L, 0L,
+            1L, 440990L, 0L, 4096L, 44099080L, 79998L, 0L, 10000L,
+        )
+        val stats = Uac2CaptureStats.fromLongArray(raw20)
+        assertTrue(stats.playbackEnabled)
+        assertEquals(440990L, stats.playbackFramesWritten)
+        assertEquals(0L, stats.playbackUnderruns)
+        assertEquals(4096, stats.playbackRingAvailable)
+        assertEquals(44099.08, stats.feedbackRateHz, 0.005)
+        assertEquals(79998L, stats.playbackPacketsOk)
+        assertEquals(0L, stats.playbackPacketErrors)
+        assertEquals(10000L, stats.feedbackPacketsOk)
+
+        // WavFileWriter -> WavFileReader round-trip (PCM_16 & PCM_24 + rewind)
+        val srcFrames = floatArrayOf(
+            -1.0f, 0.5f,
+            0.25f, -0.25f,
+            0.0f, 0.75f,
+            -0.5f, 0.125f,
+        )
+
+        for (fmt in listOf(WavFormat.PCM_16, WavFormat.PCM_24)) {
+            val wavFile = tempFolder.newFile("roundtrip_${fmt.bitsPerSample}.wav")
+            WavFileWriter(wavFile, sampleRateHz = 44100, channels = 2, format = fmt).use { w ->
+                w.writeFloatInterleaved(srcFrames, frameCount = 4)
+            }
+
+            WavFileReader(wavFile).use { r ->
+                assertEquals(44100, r.sampleRateHz)
+                assertEquals(2, r.channels)
+                assertEquals(fmt.bitsPerSample, r.bitsPerSample)
+                assertEquals(4L, r.totalFrames)
+
+                val out = FloatArray(8)
+                assertEquals(2, r.readFloatInterleaved(out, maxFrames = 2, targetChannels = 2, offsetFloats = 0))
+                assertEquals(2, r.readFloatInterleaved(out, maxFrames = 4, targetChannels = 2, offsetFloats = 4))
+                assertEquals(0, r.readFloatInterleaved(out, maxFrames = 2, targetChannels = 2, offsetFloats = 0))
+
+                val tol = if (fmt == WavFormat.PCM_24) 1e-6f else 1e-4f
+                for (i in srcFrames.indices) {
+                    assertEquals(srcFrames[i], out[i], tol)
+                }
+
+                // Rewind and re-read first frame cleanly
+                r.rewind()
+                val firstFrame = FloatArray(2)
+                assertEquals(1, r.readFloatInterleaved(firstFrame, maxFrames = 1, targetChannels = 2))
+                assertEquals(-1.0f, firstFrame[0], tol)
+                assertEquals(0.5f, firstFrame[1], tol)
+            }
+        }
+    }
+
+    @Test
+    fun wavFileReaderHandlesJunkChunksMonoUpmixFloat32Pcm32NegativeOffsetAndZeroFrames() {
+        // 1. Build a mono 32-bit IEEE Float WAV with an odd-sized JUNK chunk (5 bytes -> padded to 6)
+        //    and NaN / +Inf / out-of-range samples
+        val floatWav = tempFolder.newFile("mono_float32_junk.wav")
+        val floatSamples = floatArrayOf(0.5f, -1.5f, Float.NaN, Float.POSITIVE_INFINITY)
+        val dataSize = floatSamples.size * 4
+        val junkPayload = byteArrayOf(1, 2, 3, 4, 5) // odd length -> 1 pad byte
+        val totalRiffPayload = 4 + (8 + junkPayload.size + 1) + (8 + 16) + (8 + dataSize)
+        val bb = ByteBuffer.allocate(8 + totalRiffPayload).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray(Charsets.US_ASCII))
+        bb.putInt(totalRiffPayload)
+        bb.put("WAVE".toByteArray(Charsets.US_ASCII))
+        bb.put("JUNK".toByteArray(Charsets.US_ASCII))
+        bb.putInt(junkPayload.size)
+        bb.put(junkPayload)
+        bb.put(0.toByte()) // RIFF word-alignment pad byte
+        bb.put("fmt ".toByteArray(Charsets.US_ASCII))
+        bb.putInt(16)
+        bb.putShort(WavFileReader.FORMAT_IEEE_FLOAT.toShort())
+        bb.putShort(1) // mono
+        bb.putInt(48000)
+        bb.putInt(48000 * 4)
+        bb.putShort(4)
+        bb.putShort(32)
+        bb.put("data".toByteArray(Charsets.US_ASCII))
+        bb.putInt(dataSize)
+        for (s in floatSamples) {
+            bb.putInt(s.toBits())
+        }
+        floatWav.writeBytes(bb.array())
+
+        WavFileReader(floatWav).use { r ->
+            assertEquals(48000, r.sampleRateHz)
+            assertEquals(1, r.channels)
+            assertEquals(32, r.bitsPerSample)
+            assertEquals(4L, r.totalFrames)
+
+            // Negative offsetFloats must safely return 0 without throwing ArrayIndexOutOfBoundsException
+            val out = FloatArray(8)
+            assertEquals(0, r.readFloatInterleaved(out, maxFrames = 4, targetChannels = 2, offsetFloats = -2))
+
+            // Mono -> Stereo upmix duplicates channel 0 into both L & R
+            assertEquals(4, r.readFloatInterleaved(out, maxFrames = 4, targetChannels = 2))
+            assertEquals(0.5f, out[0], 1e-6f)
+            assertEquals(0.5f, out[1], 1e-6f)
+            assertEquals(-1.0f, out[2], 1e-6f) // -1.5 clamped
+            assertEquals(-1.0f, out[3], 1e-6f)
+            assertEquals(0.0f, out[4], 1e-6f)  // NaN sanitized
+            assertEquals(0.0f, out[5], 1e-6f)
+            assertEquals(0.0f, out[6], 1e-6f)  // +Inf sanitized
+            assertEquals(0.0f, out[7], 1e-6f)
+        }
+
+        // 2. 32-bit signed integer PCM WAV + Stereo -> Mono downmix
+        val pcm32Wav = tempFolder.newFile("stereo_pcm32.wav")
+        val pcm32Bb = ByteBuffer.allocate(44 + 8).order(ByteOrder.LITTLE_ENDIAN)
+        pcm32Bb.put("RIFF".toByteArray(Charsets.US_ASCII))
+        pcm32Bb.putInt(36 + 8)
+        pcm32Bb.put("WAVE".toByteArray(Charsets.US_ASCII))
+        pcm32Bb.put("fmt ".toByteArray(Charsets.US_ASCII))
+        pcm32Bb.putInt(16)
+        pcm32Bb.putShort(WavFileReader.FORMAT_PCM.toShort())
+        pcm32Bb.putShort(2) // stereo
+        pcm32Bb.putInt(44100)
+        pcm32Bb.putInt(44100 * 8)
+        pcm32Bb.putShort(8)
+        pcm32Bb.putShort(32)
+        pcm32Bb.put("data".toByteArray(Charsets.US_ASCII))
+        pcm32Bb.putInt(8)
+        pcm32Bb.putInt(0x40000000) // L = +0.5
+        pcm32Bb.putInt(Int.MIN_VALUE) // R = -1.0
+        pcm32Wav.writeBytes(pcm32Bb.array())
+
+        WavFileReader(pcm32Wav).use { r ->
+            assertEquals(32, r.bitsPerSample)
+            assertEquals(1L, r.totalFrames)
+            val stereo = FloatArray(2)
+            assertEquals(1, r.readFloatInterleaved(stereo, maxFrames = 1, targetChannels = 2))
+            assertEquals(0.5f, stereo[0], 1e-6f)
+            assertEquals(-1.0f, stereo[1], 1e-6f)
+            r.rewind()
+            val mono = FloatArray(1)
+            assertEquals(1, r.readFloatInterleaved(mono, maxFrames = 1, targetChannels = 1))
+            assertEquals(0.5f, mono[0], 1e-6f)
+        }
+
+        // 3. Valid 0-frame WAV (44 bytes)
+        val emptyWav = tempFolder.newFile("empty.wav")
+        emptyWav.writeBytes(WavHeader.build(44100, 2, WavFormat.PCM_16, dataBytes = 0L))
+        WavFileReader(emptyWav).use { r ->
+            assertEquals(0L, r.totalFrames)
+            assertEquals(0, r.readFloatInterleaved(FloatArray(4), maxFrames = 2, targetChannels = 2))
+        }
+    }
 }

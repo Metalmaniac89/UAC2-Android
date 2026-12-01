@@ -304,6 +304,164 @@ void resolveCapturePaths(Uac2ParsedConfig& cfg) {
     }
 }
 
+bool isOutputTerminalId(const Uac2AudioControl& ac, uint8_t id) {
+    if (id == 0) return false;
+    for (const auto& ot : ac.outputTerminals) {
+        if (ot.terminalId == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void resolvePlaybackPaths(Uac2ParsedConfig& cfg) {
+    for (const auto& asAlt : cfg.audioStreamingAlts) {
+        if (asAlt.protocol != kUsbProtocolUac2) {
+            continue;
+        }
+        if (asAlt.endpoints.empty()) {
+            continue;
+        }
+
+        const Uac2Endpoint* isoOutDataEp = nullptr;
+        const Uac2Endpoint* isoInFeedbackEp = nullptr;
+        for (const auto& ep : asAlt.endpoints) {
+            if (!isoOutDataEp && ep.isOut() && ep.isIsochronous() && ep.isDataEndpoint()) {
+                isoOutDataEp = &ep;
+            } else if (!isoInFeedbackEp && ep.isIn() && ep.isIsochronous() && ep.isFeedbackEndpoint()) {
+                isoInFeedbackEp = &ep;
+            }
+        }
+        if (!isoOutDataEp) {
+            continue;
+        }
+
+        const Uac2AudioControl* ac = findAudioControlForStreaming(cfg, asAlt.interfaceNumber);
+        // Cross-check terminal direction: a playback stream links to an AC Input Terminal
+        // (e.g., USB Streaming 0x0101). Skip if bTerminalLink points to an Output Terminal.
+        if (ac && asAlt.hasAsGeneral &&
+            !isInputTerminalId(*ac, asAlt.terminalLink) &&
+            isOutputTerminalId(*ac, asAlt.terminalLink)) {
+            continue;
+        }
+
+        Uac2PlaybackPath path;
+        path.audioStreamingInterface = asAlt.interfaceNumber;
+        path.activeAltSetting = asAlt.altSetting;
+        path.endpointAddress = isoOutDataEp->address;
+        path.maxPacketSize = isoOutDataEp->maxPacketSize;
+        path.transactionsPerMicroframe = isoOutDataEp->transactionsPerMicroframe;
+        path.interval = isoOutDataEp->interval;
+        path.syncType = isoOutDataEp->syncType();
+
+        if (isoInFeedbackEp) {
+            path.hasFeedbackEndpoint = true;
+            path.feedbackEndpointAddress = isoInFeedbackEp->address;
+            path.feedbackMaxPacketSize = isoInFeedbackEp->maxPacketSize;
+            path.feedbackInterval = isoInFeedbackEp->interval;
+        }
+
+        path.channels = asAlt.nrChannels;
+        path.subslotSize = asAlt.subslotSize;
+        path.bitResolution = asAlt.bitResolution;
+        path.formats = asAlt.formats;
+
+        if (!asAlt.hasAsGeneral) {
+            path.warnings.push_back("Missing AS_GENERAL descriptor on playback alt-setting");
+        }
+        if (!asAlt.hasFormatTypeI) {
+            path.warnings.push_back("Missing FORMAT_TYPE_I descriptor on playback alt-setting");
+        } else if ((asAlt.formats & kUac2FormatTypeIPcm) == 0u) {
+            path.warnings.push_back("Playback alt-setting is not PCM (" + hexU32(asAlt.formats) + ")");
+        }
+
+        if (!ac) {
+            path.warnings.push_back("No UAC2 Audio Control interface found for playback path");
+            cfg.playbackPaths.push_back(std::move(path));
+            continue;
+        }
+
+        path.audioControlInterface = ac->interfaceNumber;
+        path.inputTerminalId = asAlt.terminalLink;
+
+        const Uac2InputTerminal* it = nullptr;
+        for (const auto& candidate : ac->inputTerminals) {
+            if (candidate.terminalId == asAlt.terminalLink) {
+                it = &candidate;
+                break;
+            }
+        }
+
+        uint8_t clockEntityId = 0;
+        if (it) {
+            clockEntityId = it->clockSourceId;
+            if (path.channels == 0) {
+                path.channels = it->nrChannels;
+            }
+
+            // Trace Input Terminal -> (optional Feature Unit) -> Output Terminal by walking
+            // each Output Terminal's upstream sourceId chain until it reaches it->terminalId.
+            for (const auto& ot : ac->outputTerminals) {
+                uint8_t upstreamId = ot.sourceId;
+                uint8_t foundFuId = 0;
+                bool reachesIt = false;
+                std::set<uint8_t> visited;
+                while (upstreamId != 0 && visited.insert(upstreamId).second) {
+                    if (upstreamId == it->terminalId) {
+                        reachesIt = true;
+                        break;
+                    }
+                    bool stepped = false;
+                    for (const auto& fu : ac->featureUnits) {
+                        if (fu.unitId == upstreamId) {
+                            if (foundFuId == 0) {
+                                foundFuId = fu.unitId;
+                            }
+                            upstreamId = fu.sourceId;
+                            stepped = true;
+                            break;
+                        }
+                    }
+                    if (!stepped) {
+                        break;
+                    }
+                }
+                if (reachesIt) {
+                    path.outputTerminalId = ot.terminalId;
+                    path.featureUnitId = foundFuId;
+                    if (clockEntityId == 0) {
+                        clockEntityId = ot.clockSourceId;
+                    }
+                    break;
+                }
+            }
+        } else if (asAlt.terminalLink != 0) {
+            path.warnings.push_back(
+                "AS_GENERAL bTerminalLink=" + std::to_string(asAlt.terminalLink) +
+                " not found in AC Input Terminals");
+        }
+
+        if (clockEntityId == 0 && !ac->clockSources.empty()) {
+            clockEntityId = ac->clockSources.front().clockId;
+            path.warnings.push_back(
+                "No bCSourceID on playback terminals; falling back to first clock source " +
+                std::to_string(clockEntityId));
+        }
+
+        path.clockEntityId = clockEntityId;
+        if (const auto* cs = resolveClockSource(*ac, clockEntityId, path.warnings)) {
+            path.resolvedClockSourceId = cs->clockId;
+            path.clockSourceProgrammable = cs->isFrequencyProgrammable();
+            path.clockSourceHasValidityControl = cs->hasValidityControl();
+        } else if (clockEntityId != 0) {
+            path.warnings.push_back(
+                "Could not resolve clock entity " + std::to_string(clockEntityId) + " to a Clock Source");
+        }
+
+        cfg.playbackPaths.push_back(std::move(path));
+    }
+}
+
 void writeEndpointJson(std::ostringstream& os, const Uac2Endpoint& ep) {
     os << "{\"address\":\"" << hexU8(ep.address) << "\""
        << ",\"direction\":\"" << (ep.isIn() ? "IN" : "OUT") << "\""
@@ -664,6 +822,7 @@ Uac2ParsedConfig parseRawConfigurationDescriptor(const uint8_t* data, size_t len
 
     cfg.parsedBytes = offset;
     resolveCapturePaths(cfg);
+    resolvePlaybackPaths(cfg);
     return cfg;
 }
 
@@ -921,6 +1080,42 @@ std::string toJson(const Uac2ProbeResult& r) {
         for (size_t w = 0; w < cp.warnings.size(); ++w) {
             if (w > 0) os << ",";
             os << "\"" << escapeJson(cp.warnings[w]) << "\"";
+        }
+        os << "]}";
+    }
+    os << "],";
+
+    os << "\"playbackPaths\":[";
+    for (size_t i = 0; i < r.config.playbackPaths.size(); ++i) {
+        const auto& pp = r.config.playbackPaths[i];
+        if (i > 0) os << ",";
+        os << "{\"audioControlInterface\":" << static_cast<int>(pp.audioControlInterface)
+           << ",\"audioStreamingInterface\":" << static_cast<int>(pp.audioStreamingInterface)
+           << ",\"activeAltSetting\":" << static_cast<int>(pp.activeAltSetting)
+           << ",\"endpointAddress\":\"" << hexU8(pp.endpointAddress) << "\""
+           << ",\"maxPacketSize\":" << pp.maxPacketSize
+           << ",\"transactionsPerMicroframe\":" << static_cast<int>(pp.transactionsPerMicroframe)
+           << ",\"interval\":" << static_cast<int>(pp.interval)
+           << ",\"syncType\":\"" << formatSyncType(pp.syncType) << "\""
+           << ",\"hasFeedbackEndpoint\":" << (pp.hasFeedbackEndpoint ? "true" : "false")
+           << ",\"feedbackEndpointAddress\":\"" << hexU8(pp.feedbackEndpointAddress) << "\""
+           << ",\"feedbackMaxPacketSize\":" << pp.feedbackMaxPacketSize
+           << ",\"feedbackInterval\":" << static_cast<int>(pp.feedbackInterval)
+           << ",\"channels\":" << static_cast<int>(pp.channels)
+           << ",\"subslotSize\":" << static_cast<int>(pp.subslotSize)
+           << ",\"bitResolution\":" << static_cast<int>(pp.bitResolution)
+           << ",\"formats\":\"" << hexU32(pp.formats) << "\""
+           << ",\"inputTerminalId\":" << static_cast<int>(pp.inputTerminalId)
+           << ",\"outputTerminalId\":" << static_cast<int>(pp.outputTerminalId)
+           << ",\"featureUnitId\":" << static_cast<int>(pp.featureUnitId)
+           << ",\"clockEntityId\":" << static_cast<int>(pp.clockEntityId)
+           << ",\"resolvedClockSourceId\":" << static_cast<int>(pp.resolvedClockSourceId)
+           << ",\"clockSourceProgrammable\":" << (pp.clockSourceProgrammable ? "true" : "false")
+           << ",\"clockSourceHasValidityControl\":" << (pp.clockSourceHasValidityControl ? "true" : "false")
+           << ",\"warnings\":[";
+        for (size_t w = 0; w < pp.warnings.size(); ++w) {
+            if (w > 0) os << ",";
+            os << "\"" << escapeJson(pp.warnings[w]) << "\"";
         }
         os << "]}";
     }

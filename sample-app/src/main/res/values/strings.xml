@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">TONEX UAC2 Capture</string>
+    <string name="app_name">TONEX UAC2 Full-Duplex</string>
     <string name="scan_usb">Scan USB</string>
     <string name="probe_device">Probe Device</string>
     <string name="copy_json">Copy JSON</string>
@@ -8,13 +8,19 @@
     <string name="temp_detach_clock">Temp-detach AC interface to query Clock (GET_CUR/GET_RANGE)</string>
     <string name="no_device">No USB audio device detected. Plug in TONEX Plug via USB-C and tap Scan USB.</string>
 
-    <string name="start_capture">Start Capture</string>
-    <string name="stop_capture">Stop Capture</string>
+    <string name="start_capture">Start Full-Duplex</string>
+    <string name="stop_capture">Stop Full-Duplex</string>
     <string name="record_10s_wav">Record 10s WAV</string>
     <string name="stop_recording">Stop Rec</string>
     <string name="play_last_wav">Play Last WAV</string>
     <string name="stop_playback">Stop Playback</string>
     <string name="share_wav">Share WAV</string>
-    <string name="capture_idle">Idle — tap Start Capture to stream raw UAC2 ISO IN audio.</string>
+    <string name="start_tone">440 Hz Tone</string>
+    <string name="stop_tone">Stop Tone</string>
+    <string name="monitor_thru">Monitor Thru (Capture → TONEX Headphones, -6 dB)</string>
+    <string name="record_24bit_wav">Record 24-bit PCM WAV (off = 16-bit PCM)</string>
+    <string name="loop_wav">Loop WAV Playback (for 60s+ full-duplex soak)</string>
+    <string name="route_phone_speaker">Route WAV to Phone Speaker (no USB unplugging)</string>
+    <string name="capture_idle">Idle — tap Start Full-Duplex to stream UAC2 ISO IN + OUT audio.</string>
     <string name="no_wav_yet">No WAV recorded yet.</string>
 </resources>

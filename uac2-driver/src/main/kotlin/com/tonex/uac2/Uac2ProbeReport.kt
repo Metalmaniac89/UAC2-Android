@@ -26,6 +26,33 @@ data class Uac2CapturePathReport(
     val warnings: List<String>,
 )
 
+data class Uac2PlaybackPathReport(
+    val audioControlInterface: Int,
+    val audioStreamingInterface: Int,
+    val activeAltSetting: Int,
+    val endpointAddress: String,
+    val maxPacketSize: Int,
+    val transactionsPerMicroframe: Int,
+    val interval: Int,
+    val syncType: String,
+    val hasFeedbackEndpoint: Boolean,
+    val feedbackEndpointAddress: String,
+    val feedbackMaxPacketSize: Int,
+    val feedbackInterval: Int,
+    val channels: Int,
+    val subslotSize: Int,
+    val bitResolution: Int,
+    val formats: String,
+    val inputTerminalId: Int,
+    val outputTerminalId: Int,
+    val featureUnitId: Int,
+    val clockEntityId: Int,
+    val resolvedClockSourceId: Int,
+    val clockSourceProgrammable: Boolean,
+    val clockSourceHasValidityControl: Boolean,
+    val warnings: List<String>,
+)
+
 data class Uac2InterfaceReport(
     val interfaceNumber: Int,
     val altSetting: Int,
@@ -73,6 +100,7 @@ data class Uac2ProbeReport(
     val parsedBytes: Int,
     val interfaces: List<Uac2InterfaceReport>,
     val capturePaths: List<Uac2CapturePathReport>,
+    val playbackPaths: List<Uac2PlaybackPathReport> = emptyList(),
     val warnings: List<String>,
     val clockQuery: Uac2ClockQueryReport,
     val rawConfigHex: String,
@@ -108,6 +136,30 @@ data class Uac2ProbeReport(
                 appendLine("  Clock Source     : entity=${cp.clockEntityId} -> clockId=${cp.resolvedClockSourceId} (programmable=${cp.clockSourceProgrammable})")
                 if (cp.warnings.isNotEmpty()) {
                     appendLine("  Warnings         : ${cp.warnings.joinToString("; ")}")
+                }
+            }
+        }
+        appendLine()
+
+        if (playbackPaths.isEmpty()) {
+            appendLine("Playback Paths : NONE FOUND")
+        } else {
+            playbackPaths.forEachIndexed { idx, pp ->
+                appendLine("--- Playback Path #${idx + 1} ---")
+                appendLine("  AC Interface     : ${pp.audioControlInterface}")
+                appendLine("  AS OUT Interface : ${pp.audioStreamingInterface} (alt ${pp.activeAltSetting})")
+                appendLine("  ISO OUT Endpoint : ${pp.endpointAddress} (${pp.syncType})")
+                appendLine("  Packet Geometry  : wMaxPacketSize=${pp.maxPacketSize} x${pp.transactionsPerMicroframe}, bInterval=${pp.interval}")
+                if (pp.hasFeedbackEndpoint) {
+                    appendLine("  Feedback EP      : ${pp.feedbackEndpointAddress} (wMaxPacketSize=${pp.feedbackMaxPacketSize}, bInterval=${pp.feedbackInterval})")
+                } else {
+                    appendLine("  Feedback EP      : NONE (nominal / IN-locked fallback)")
+                }
+                appendLine("  PCM Format       : ${pp.channels} ch, subslot=${pp.subslotSize} B, ${pp.bitResolution}-bit (bmFormats=${pp.formats})")
+                appendLine("  Topology         : IT ${pp.inputTerminalId} -> FU ${pp.featureUnitId} -> OT ${pp.outputTerminalId}")
+                appendLine("  Clock Source     : entity=${pp.clockEntityId} -> clockId=${pp.resolvedClockSourceId} (programmable=${pp.clockSourceProgrammable})")
+                if (pp.warnings.isNotEmpty()) {
+                    appendLine("  Warnings         : ${pp.warnings.joinToString("; ")}")
                 }
             }
         }
@@ -167,6 +219,7 @@ data class Uac2ProbeReport(
 
             val interfaces = parseInterfaces(config.optJSONArray("interfaces"))
             val capturePaths = parseCapturePaths(config.optJSONArray("capturePaths"))
+            val playbackPaths = parsePlaybackPaths(config.optJSONArray("playbackPaths"))
             val warnings = parseStringList(config.optJSONArray("warnings"))
             val ranges = parseClockRanges(clock.optJSONArray("supportedRanges"))
 
@@ -188,6 +241,7 @@ data class Uac2ProbeReport(
                 parsedBytes = config.optInt("parsedBytes", 0),
                 interfaces = interfaces,
                 capturePaths = capturePaths,
+                playbackPaths = playbackPaths,
                 warnings = warnings,
                 clockQuery = Uac2ClockQueryReport(
                     attempted = clock.optBoolean("attempted", false),
@@ -246,6 +300,39 @@ data class Uac2ProbeReport(
                     formats = obj.optString("formats"),
                     outputTerminalId = obj.optInt("outputTerminalId"),
                     inputTerminalId = obj.optInt("inputTerminalId"),
+                    featureUnitId = obj.optInt("featureUnitId"),
+                    clockEntityId = obj.optInt("clockEntityId"),
+                    resolvedClockSourceId = obj.optInt("resolvedClockSourceId"),
+                    clockSourceProgrammable = obj.optBoolean("clockSourceProgrammable"),
+                    clockSourceHasValidityControl = obj.optBoolean("clockSourceHasValidityControl"),
+                    warnings = parseStringList(obj.optJSONArray("warnings")),
+                )
+            }
+        }
+
+        private fun parsePlaybackPaths(arr: JSONArray?): List<Uac2PlaybackPathReport> {
+            if (arr == null) return emptyList()
+            return List(arr.length()) { idx ->
+                val obj = arr.getJSONObject(idx)
+                Uac2PlaybackPathReport(
+                    audioControlInterface = obj.optInt("audioControlInterface"),
+                    audioStreamingInterface = obj.optInt("audioStreamingInterface"),
+                    activeAltSetting = obj.optInt("activeAltSetting"),
+                    endpointAddress = obj.optString("endpointAddress"),
+                    maxPacketSize = obj.optInt("maxPacketSize"),
+                    transactionsPerMicroframe = obj.optInt("transactionsPerMicroframe", 1),
+                    interval = obj.optInt("interval"),
+                    syncType = obj.optString("syncType"),
+                    hasFeedbackEndpoint = obj.optBoolean("hasFeedbackEndpoint", false),
+                    feedbackEndpointAddress = obj.optString("feedbackEndpointAddress", "0x00"),
+                    feedbackMaxPacketSize = obj.optInt("feedbackMaxPacketSize", 0),
+                    feedbackInterval = obj.optInt("feedbackInterval", 0),
+                    channels = obj.optInt("channels"),
+                    subslotSize = obj.optInt("subslotSize"),
+                    bitResolution = obj.optInt("bitResolution"),
+                    formats = obj.optString("formats"),
+                    inputTerminalId = obj.optInt("inputTerminalId"),
+                    outputTerminalId = obj.optInt("outputTerminalId"),
                     featureUnitId = obj.optInt("featureUnitId"),
                     clockEntityId = obj.optInt("clockEntityId"),
                     resolvedClockSourceId = obj.optInt("resolvedClockSourceId"),

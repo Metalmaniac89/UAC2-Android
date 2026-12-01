@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(UAC2_BUILD_TESTS "Build host-side C++ unit tests for uac2_core" OFF)
 
-# Pure C++17 UAC2 core: descriptor parser, lock-free SPSC ring buffer, PCM decoders, WAV writer
+# Pure C++17 UAC2 core: descriptor parser, lock-free SPSC ring buffer, PCM codecs, feedback pacer, WAV writer
 # (no libusb / JNI dependency; 100% host-testable via ctest)
 add_library(uac2_core STATIC
     uac2_descriptors.cpp
@@ -15,6 +15,10 @@ add_library(uac2_core STATIC
     spsc_ring_buffer.h
     pcm_decoder.cpp
     pcm_decoder.h
+    pcm_encoder.cpp
+    pcm_encoder.h
+    uac2_feedback_pacer.cpp
+    uac2_feedback_pacer.h
     wav_writer.cpp
     wav_writer.h
 )

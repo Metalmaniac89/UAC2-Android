@@ -183,6 +183,34 @@ class Uac2ProbeReportTest {
                     "warnings": []
                   }
                 ],
+                "playbackPaths": [
+                  {
+                    "audioControlInterface": 2,
+                    "audioStreamingInterface": 4,
+                    "activeAltSetting": 1,
+                    "endpointAddress": "0x03",
+                    "maxPacketSize": 56,
+                    "transactionsPerMicroframe": 1,
+                    "interval": 1,
+                    "syncType": "Asynchronous",
+                    "hasFeedbackEndpoint": true,
+                    "feedbackEndpointAddress": "0x83",
+                    "feedbackMaxPacketSize": 4,
+                    "feedbackInterval": 4,
+                    "channels": 2,
+                    "subslotSize": 4,
+                    "bitResolution": 24,
+                    "formats": "0x00000001",
+                    "inputTerminalId": 4,
+                    "outputTerminalId": 6,
+                    "featureUnitId": 5,
+                    "clockEntityId": 7,
+                    "resolvedClockSourceId": 7,
+                    "clockSourceProgrammable": true,
+                    "clockSourceHasValidityControl": true,
+                    "warnings": []
+                  }
+                ],
                 "warnings": []
               },
               "clockQuery": {
@@ -233,6 +261,25 @@ class Uac2ProbeReportTest {
         assertEquals(2, cp.featureUnitId)
         assertEquals(7, cp.resolvedClockSourceId)
 
+        assertEquals(1, report.playbackPaths.size)
+        val pp = report.playbackPaths.single()
+        assertEquals(2, pp.audioControlInterface)
+        assertEquals(4, pp.audioStreamingInterface)
+        assertEquals(1, pp.activeAltSetting)
+        assertEquals("0x03", pp.endpointAddress)
+        assertEquals(56, pp.maxPacketSize)
+        assertTrue(pp.hasFeedbackEndpoint)
+        assertEquals("0x83", pp.feedbackEndpointAddress)
+        assertEquals(4, pp.feedbackMaxPacketSize)
+        assertEquals(4, pp.feedbackInterval)
+        assertEquals(2, pp.channels)
+        assertEquals(4, pp.subslotSize)
+        assertEquals(24, pp.bitResolution)
+        assertEquals(4, pp.inputTerminalId)
+        assertEquals(5, pp.featureUnitId)
+        assertEquals(6, pp.outputTerminalId)
+        assertEquals(7, pp.resolvedClockSourceId)
+
         assertTrue(report.clockQuery.attempted)
         assertTrue(report.clockQuery.temporaryDetachUsed)
         assertEquals("OK", report.clockQuery.status)
@@ -247,5 +294,8 @@ class Uac2ProbeReportTest {
         assertTrue(summary.contains("327 / 327 bytes"))
         assertTrue(summary.contains("tempDetach=true"))
         assertTrue(summary.contains("Clock Valid      : true"))
+        assertTrue(summary.contains("Playback Path #1"))
+        assertTrue(summary.contains("0x03"))
+        assertTrue(summary.contains("0x83"))
     }
 }

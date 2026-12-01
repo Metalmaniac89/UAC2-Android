@@ -1,5 +1,7 @@
 #include "pcm_decoder.h"
+#include "pcm_encoder.h"
 #include "spsc_ring_buffer.h"
+#include "uac2_feedback_pacer.h"
 #include "wav_writer.h"
 
 #include <atomic>
@@ -562,6 +564,246 @@ void testTonexPlugIsoMicroframeBurstToWavRegression() {
     }
 }
 
+void testPcmEncoderRoundTripAndEdgeCases() {
+    // 1. TONEX Plug MSB-aligned 24-in-32 S32_LE (bSubslotSize=4, bBitResolution=24)
+    const float src[10] = {
+        0.0f,
+        -1.0f,
+        8388607.0f / 8388608.0f,
+        0.5f,
+        -0.5f,
+        0.25f,
+        -0.25f,
+        1.0f / 8388608.0f,
+        -1.0f / 8388608.0f,
+        1.0f, // clamps to +8388607 / 8388608 (0x7FFFFF00) without wrapping
+    };
+    uint8_t s32Buf[5 * 2 * 4] = {};
+    const size_t enc32 = encodeFloatToPcm(src, 5, PcmFormat::S32_LE, 2, 24, s32Buf, sizeof(s32Buf));
+    EXPECT_EQ(enc32, size_t{5});
+
+    // Verify exact MSB-aligned 24-in-32 wire bytes (low byte ALWAYS 0x00)
+    for (size_t s = 0; s < 10; ++s) {
+        EXPECT_EQ(s32Buf[s * 4 + 0], uint8_t{0x00});
+    }
+    EXPECT_EQ(readU32Le(s32Buf + 0 * 4), uint32_t{0x00000000u});
+    EXPECT_EQ(readU32Le(s32Buf + 1 * 4), uint32_t{0x80000000u});
+    EXPECT_EQ(readU32Le(s32Buf + 2 * 4), uint32_t{0x7FFFFF00u});
+    EXPECT_EQ(readU32Le(s32Buf + 3 * 4), uint32_t{0x40000000u});
+    EXPECT_EQ(readU32Le(s32Buf + 4 * 4), uint32_t{0xC0000000u});
+    EXPECT_EQ(readU32Le(s32Buf + 7 * 4), uint32_t{0x00000100u});
+    EXPECT_EQ(readU32Le(s32Buf + 8 * 4), uint32_t{0xFFFFFF00u});
+    EXPECT_EQ(readU32Le(s32Buf + 9 * 4), uint32_t{0x7FFFFF00u});
+
+    // Round-trip back through pcm_decoder
+    float dec32[10] = {};
+    EXPECT_EQ(decodePcmToFloat(s32Buf, sizeof(s32Buf), PcmFormat::S32_LE, 2, dec32, 5), size_t{5});
+    for (size_t s = 0; s < 9; ++s) {
+        EXPECT_NEAR(dec32[s], src[s], 1e-7f);
+    }
+    EXPECT_NEAR(dec32[9], 8388607.0f / 8388608.0f, 1e-7f);
+
+    // 2. Full 32-bit S32_LE (bitResolution=32)
+    const float full32In[4] = {-1.0f, 1.0f, 0.5f, -0.5f};
+    uint8_t full32Buf[16] = {};
+    EXPECT_EQ(encodeFloatToPcm(full32In, 2, PcmFormat::S32_LE, 2, 32, full32Buf, sizeof(full32Buf)), size_t{2});
+    EXPECT_EQ(readU32Le(full32Buf + 0), uint32_t{0x80000000u});
+    EXPECT_EQ(readU32Le(full32Buf + 4), uint32_t{0x7FFFFFFFu});
+    EXPECT_EQ(readU32Le(full32Buf + 8), uint32_t{0x40000000u});
+    EXPECT_EQ(readU32Le(full32Buf + 12), uint32_t{0xC0000000u});
+
+    // 3. S24_3LE round-trip
+    uint8_t s24Buf[5 * 2 * 3] = {};
+    EXPECT_EQ(encodeFloatToPcm(src, 5, PcmFormat::S24_3LE, 2, 24, s24Buf, sizeof(s24Buf)), size_t{5});
+    float dec24[10] = {};
+    EXPECT_EQ(decodePcmToFloat(s24Buf, sizeof(s24Buf), PcmFormat::S24_3LE, 2, dec24, 5), size_t{5});
+    for (size_t s = 0; s < 9; ++s) {
+        EXPECT_NEAR(dec24[s], src[s], 1e-7f);
+    }
+
+    // 4. S16_LE round-trip
+    const float s16In[6] = {-1.0f, 32767.0f / 32768.0f, 0.5f, -0.5f, 0.0f, 1.0f};
+    uint8_t s16Buf[12] = {};
+    EXPECT_EQ(encodeFloatToPcm(s16In, 3, PcmFormat::S16_LE, 2, 16, s16Buf, sizeof(s16Buf)), size_t{3});
+    float dec16[6] = {};
+    EXPECT_EQ(decodePcmToFloat(s16Buf, sizeof(s16Buf), PcmFormat::S16_LE, 2, dec16, 3), size_t{3});
+    for (size_t s = 0; s < 5; ++s) {
+        EXPECT_NEAR(dec16[s], s16In[s], 1e-5f);
+    }
+    EXPECT_NEAR(dec16[5], 32767.0f / 32768.0f, 1e-5f);
+
+    // 5. NaN / +/-Inf sanitization, out-of-range clamping, and buffer capacity clamp
+    const float dirty[6] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        2.5f,
+        -3.5f,
+        0.5f,
+    };
+    uint8_t dirtyOut[24] = {};
+    EXPECT_EQ(encodeFloatToPcm(dirty, 3, PcmFormat::S32_LE, 2, 24, dirtyOut, sizeof(dirtyOut)), size_t{3});
+    EXPECT_EQ(readU32Le(dirtyOut + 0), uint32_t{0x00000000u});  // NaN -> 0
+    EXPECT_EQ(readU32Le(dirtyOut + 4), uint32_t{0x00000000u});  // +Inf -> 0
+    EXPECT_EQ(readU32Le(dirtyOut + 8), uint32_t{0x00000000u});  // -Inf -> 0
+    EXPECT_EQ(readU32Le(dirtyOut + 12), uint32_t{0x7FFFFF00u}); // +2.5 -> +FS
+    EXPECT_EQ(readU32Le(dirtyOut + 16), uint32_t{0x80000000u}); // -3.5 -> -FS
+    EXPECT_EQ(readU32Le(dirtyOut + 20), uint32_t{0x40000000u}); // +0.5
+
+    // Buffer too small for all frames -> encodes only complete frames that fit
+    uint8_t smallBuf[15] = {};
+    EXPECT_EQ(encodeFloatToPcm(dirty, 3, PcmFormat::S32_LE, 2, 24, smallBuf, sizeof(smallBuf)), size_t{1});
+    EXPECT_EQ(encodeFloatToPcm(dirty, 3, PcmFormat::S32_LE, 2, 24, smallBuf, 7), size_t{0});
+    EXPECT_EQ(encodeFloatToPcm(nullptr, 3, PcmFormat::S32_LE, 2, 24, smallBuf, sizeof(smallBuf)), size_t{0});
+    EXPECT_EQ(encodeFloatToPcm(dirty, 3, PcmFormat::Unknown, 2, 24, smallBuf, sizeof(smallBuf)), size_t{0});
+}
+
+void testUac2FeedbackPacerPrecisionAndClamping() {
+    // 1. Nominal High-Speed 44,100 Hz (TONEX Plug: EP 0x03, bInterval=1 -> 8000 uframes/s, max 56/8 = 7 frames)
+    Uac2FeedbackPacer pacer;
+    pacer.init(/*sampleRateHz=*/44100u, /*isHighOrSuperSpeed=*/true, /*dataEndpointInterval=*/1u, /*maxFramesPerPacket=*/7u);
+    EXPECT_EQ(pacer.intervalsPerSecond(), uint32_t{8000});
+    EXPECT_EQ(pacer.maxFramesPerPacket(), uint32_t{7});
+    EXPECT_TRUE(!pacer.hasValidFeedback());
+    EXPECT_NEAR(static_cast<float>(pacer.currentRateHz()), 44100.0f, 0.01f);
+
+    // Run 10 seconds (80,000 HS microframes) at nominal rate -> must average 44,100.00 Hz exactly
+    uint64_t totalNominalFrames = 0;
+    for (int i = 0; i < 80000; ++i) {
+        const uint32_t n = pacer.nextPacketFrames();
+        EXPECT_TRUE(n == 5u || n == 6u);
+        EXPECT_TRUE(n <= 7u);
+        totalNominalFrames += n;
+    }
+    EXPECT_EQ(totalNominalFrames, uint64_t{441000});
+
+    // 2. Explicit 16.16 HS feedback: 0x00058333 = 361267 / 65536 = 5.512496948... -> 44,099.976 Hz
+    auto writeU32LeLocal = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+
+    uint8_t fb[4] = {};
+    writeU32LeLocal(fb, 0x00058333u);
+    EXPECT_TRUE(pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    EXPECT_TRUE(pacer.hasValidFeedback());
+    EXPECT_EQ(pacer.feedbackAcceptedCount(), uint64_t{1});
+    EXPECT_NEAR(static_cast<float>(pacer.currentRateHz()), 44099.976f, 0.02f);
+
+    // 3. Hardware-measured TONEX Plug crystal rate (~44,099.08 Hz):
+    //    44099.08 / 8000 * 65536 = 361259.66336 -> dithers 2/3 at 0x0005832C (44099.121 Hz)
+    //    and 1/3 at 0x0005832B (44098.999 Hz), averaging 44,099.080 Hz.
+    pacer.init(44100u, true, 1u, 7u);
+    uint64_t totalCrystalFrames = 0;
+    for (int ms = 0; ms < 10000; ++ms) {
+        const uint32_t rawFb = (ms % 3 == 0) ? 0x0005832Bu : 0x0005832Cu;
+        writeU32LeLocal(fb, rawFb);
+        EXPECT_TRUE(pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+        // 8 HS microframes per 1 ms (matching bInterval=4 on EP 0x83)
+        for (int u = 0; u < 8; ++u) {
+            const uint32_t n = pacer.nextPacketFrames();
+            EXPECT_TRUE(n == 5u || n == 6u);
+            totalCrystalFrames += n;
+        }
+    }
+    const double measuredCrystalHz = static_cast<double>(totalCrystalFrames) / 10.0;
+    EXPECT_NEAR(static_cast<float>(measuredCrystalHz), 44099.08f, 0.15f);
+
+    // 4. Reject invalid / out-of-range (+/-5%) feedback packets without corrupting current rate
+    const uint64_t rateBeforeReject = pacer.currentRateMilliHz();
+    const uint64_t rejectedBefore = pacer.feedbackRejectedCount();
+
+    writeU32LeLocal(fb, 0x00000000u); // zero
+    EXPECT_TRUE(!pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    writeU32LeLocal(fb, 0xFFFFFFFFu); // huge overflow
+    EXPECT_TRUE(!pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    writeU32LeLocal(fb, 0x00060000u); // 6.0 * 8000 = 48000 Hz (> +5% of 44100)
+    EXPECT_TRUE(!pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    writeU32LeLocal(fb, 0x00050000u); // 5.0 * 8000 = 40000 Hz (< -5% of 44100)
+    EXPECT_TRUE(!pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    EXPECT_TRUE(!pacer.updateFromFeedbackPacket(fb, 2)); // short packet
+    EXPECT_TRUE(!pacer.updateFromFeedbackPacket(nullptr, 4));
+
+    EXPECT_EQ(pacer.currentRateMilliHz(), rateBeforeReject);
+    EXPECT_EQ(pacer.feedbackRejectedCount(), rejectedBefore + 6u);
+
+    // 5. Clamping to tight maxFramesPerPacket (e.g. wMaxPacketSize=40 -> 5 frames max)
+    Uac2FeedbackPacer tightPacer;
+    tightPacer.init(44100u, true, 1u, /*maxFramesPerPacket=*/5u);
+    for (int i = 0; i < 64; ++i) {
+        EXPECT_TRUE(tightPacer.nextPacketFrames() <= 5u);
+    }
+
+    // 6. Full-Speed 3-byte 10.14 feedback (44.100 frames / 1 ms -> round(44.1 * 16384) = 722534 = 0x0B0666)
+    Uac2FeedbackPacer fsPacer;
+    fsPacer.init(44100u, /*isHighOrSuperSpeed=*/false, /*dataEndpointInterval=*/1u, /*maxFramesPerPacket=*/48u);
+    EXPECT_EQ(fsPacer.intervalsPerSecond(), uint32_t{1000});
+    const uint32_t fsRaw = 0x0B0666u;
+    const uint8_t fsFb[3] = {
+        static_cast<uint8_t>(fsRaw & 0xFFu),
+        static_cast<uint8_t>((fsRaw >> 8) & 0xFFu),
+        static_cast<uint8_t>((fsRaw >> 16) & 0xFFu),
+    };
+    EXPECT_TRUE(fsPacer.updateFromFeedbackPacket(fsFb, sizeof(fsFb)));
+    EXPECT_NEAR(static_cast<float>(fsPacer.currentRateHz()), 44100.0f, 0.1f);
+    uint64_t fsFrames = 0;
+    for (int ms = 0; ms < 1000; ++ms) {
+        const uint32_t n = fsPacer.nextPacketFrames();
+        EXPECT_TRUE(n == 44u || n == 45u);
+        fsFrames += n;
+    }
+    EXPECT_TRUE(fsFrames >= 44099u && fsFrames <= 44101u);
+
+    // 7. High-Speed with bInterval > 1 (e.g. bInterval=4 -> 8 uframes = 1 ms/interval, 1000 intervals/sec):
+    //    Per USB 2.0 §5.12.4.2, HS 16.16 feedback reports samples per microframe (0x00058333 = 5.5125),
+    //    which scales by 2^(bInterval - 1) = 8 to 44.1 frames per 1 ms service interval.
+    Uac2FeedbackPacer hsB4Pacer;
+    hsB4Pacer.init(44100u, /*isHighOrSuperSpeed=*/true, /*dataEndpointInterval=*/4u, /*maxFramesPerPacket=*/48u);
+    EXPECT_EQ(hsB4Pacer.intervalsPerSecond(), uint32_t{1000});
+    writeU32LeLocal(fb, 0x00058333u); // 5.5125 frames/microframe
+    EXPECT_TRUE(hsB4Pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    EXPECT_NEAR(static_cast<float>(hsB4Pacer.currentRateHz()), 44099.976f, 0.05f);
+    uint64_t hsB4Frames = 0;
+    for (int ms = 0; ms < 1000; ++ms) {
+        const uint32_t n = hsB4Pacer.nextPacketFrames();
+        EXPECT_TRUE(n == 44u || n == 45u);
+        hsB4Frames += n;
+    }
+    EXPECT_TRUE(hsB4Frames >= 44099u && hsB4Frames <= 44101u);
+
+    // Quirky HS bInterval=4 device reporting per-service-interval 16.16 (44.1 * 65536 = 0x002C199A)
+    writeU32LeLocal(fb, 0x002C199Au);
+    EXPECT_TRUE(hsB4Pacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    EXPECT_NEAR(static_cast<float>(hsB4Pacer.currentRateHz()), 44100.0f, 0.1f);
+
+    // 8. Capture-locked EMA fallback (clamped to +/-2%) & handoff to explicit feedback
+    Uac2FeedbackPacer fallbackPacer;
+    fallbackPacer.init(44100u, true, 1u, 7u);
+    // Feed artificially high capture frames (7/uframe) -> EMA must clamp at +2% (~44,982 Hz)
+    for (int i = 0; i < 4000; ++i) {
+        fallbackPacer.updateFromCaptureFallback(7u);
+    }
+    EXPECT_TRUE(!fallbackPacer.hasValidFeedback());
+    EXPECT_NEAR(static_cast<float>(fallbackPacer.currentRateHz()), 44100.0f * 1.02f, 5.0f);
+    // Once explicit feedback arrives, fallback is permanently ignored
+    writeU32LeLocal(fb, 0x00058333u);
+    EXPECT_TRUE(fallbackPacer.updateFromFeedbackPacket(fb, sizeof(fb)));
+    EXPECT_TRUE(fallbackPacer.hasValidFeedback());
+    const uint64_t rateAfterExplicit = fallbackPacer.currentRateMilliHz();
+    fallbackPacer.updateFromCaptureFallback(7u);
+    EXPECT_EQ(fallbackPacer.currentRateMilliHz(), rateAfterExplicit);
+
+    // 9. Extreme sampleRateHz safety (0 -> 44100, UINT32_MAX -> clamped to 1,536,000 without overflow)
+    Uac2FeedbackPacer extremePacer;
+    extremePacer.init(0u, true, 1u, 7u);
+    EXPECT_EQ(extremePacer.nominalSampleRateHz(), uint32_t{44100});
+    extremePacer.init(std::numeric_limits<uint32_t>::max(), true, 1u, 256u);
+    EXPECT_EQ(extremePacer.nominalSampleRateHz(), uint32_t{1536000});
+    EXPECT_TRUE(extremePacer.nextPacketFrames() <= 256u);
+}
+
 } // namespace
 
 int main() {
@@ -569,6 +811,8 @@ int main() {
     testSpscConcurrentStress();
     testPcmDecoderS32TonexFormat();
     testPcmDecoderS24AndS16();
+    testPcmEncoderRoundTripAndEdgeCases();
+    testUac2FeedbackPacerPrecisionAndClamping();
     testWavHeaderAndWriter();
     testTonexPlugIsoMicroframeBurstToWavRegression();
 

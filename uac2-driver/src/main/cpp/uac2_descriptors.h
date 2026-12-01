@@ -131,11 +131,13 @@ struct Uac2Endpoint {
     uint16_t csLockDelay = 0;
 
     bool isIn() const { return (address & 0x80u) != 0u; }
+    bool isOut() const { return !isIn(); }
     uint8_t transferType() const { return attributes & 0x03u; }
     uint8_t syncType() const { return (attributes >> 2) & 0x03u; }
     uint8_t usageType() const { return (attributes >> 4) & 0x03u; }
     bool isIsochronous() const { return transferType() == 0x01u; }
     bool isDataEndpoint() const { return usageType() == 0x00u || usageType() == 0x02u; }
+    bool isFeedbackEndpoint() const { return usageType() == 0x01u; }
 };
 
 struct Uac2AudioControl {
@@ -207,6 +209,38 @@ struct Uac2CapturePath {
     std::vector<std::string> warnings;
 };
 
+struct Uac2PlaybackPath {
+    uint8_t audioControlInterface = 0;
+    uint8_t audioStreamingInterface = 0;
+    uint8_t activeAltSetting = 0;
+
+    uint8_t endpointAddress = 0;
+    uint16_t maxPacketSize = 0;
+    uint8_t transactionsPerMicroframe = 1;
+    uint8_t interval = 0;
+    uint8_t syncType = 0; // 0=none, 1=async, 2=adaptive, 3=sync
+
+    bool hasFeedbackEndpoint = false;
+    uint8_t feedbackEndpointAddress = 0;
+    uint16_t feedbackMaxPacketSize = 0;
+    uint8_t feedbackInterval = 0;
+
+    uint8_t channels = 0;
+    uint8_t subslotSize = 0;
+    uint8_t bitResolution = 0;
+    uint32_t formats = 0;
+
+    uint8_t inputTerminalId = 0;
+    uint8_t outputTerminalId = 0;
+    uint8_t featureUnitId = 0;
+    uint8_t clockEntityId = 0;
+    uint8_t resolvedClockSourceId = 0;
+    bool clockSourceProgrammable = false;
+    bool clockSourceHasValidityControl = false;
+
+    std::vector<std::string> warnings;
+};
+
 struct Uac2ParsedConfig {
     bool valid = false;
     uint8_t configValue = 0;
@@ -219,6 +253,7 @@ struct Uac2ParsedConfig {
     std::vector<Uac2AudioControl> audioControls;
     std::vector<Uac2AudioStreamingAlt> audioStreamingAlts;
     std::vector<Uac2CapturePath> capturePaths;
+    std::vector<Uac2PlaybackPath> playbackPaths;
     std::vector<std::string> warnings;
 };
 

@@ -15,8 +15,9 @@
 
 namespace {
 
-constexpr jsize kCaptureStatsFieldCount = 12;
-constexpr size_t kJniReadChunkFloats = 2048; // 8 KB stack buffer (zero heap alloc per pull)
+constexpr jsize kLegacyCaptureStatsFieldCount = 12;
+constexpr jsize kCaptureStatsFieldCount = 20;
+constexpr size_t kJniReadChunkFloats = 2048; // 8 KB stack buffer (zero heap alloc per read/write)
 
 std::mutex gSessionsMutex;
 jlong gNextSessionId = 1;
@@ -140,7 +141,9 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeStartCapture(
     jint requestedSampleRateHz,
     jint numUrbs,
     jint packetsPerUrb,
-    jint ringCapacityFrames) {
+    jint ringCapacityFrames,
+    jboolean enablePlayback,
+    jint playbackRingCapacityFrames) {
     try {
         const std::vector<uint8_t> fallbackBytes = copyByteArray(env, rawDescriptors);
 
@@ -152,6 +155,10 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeStartCapture(
         cfg.packetsPerUrb = packetsPerUrb > 0 ? static_cast<uint32_t>(packetsPerUrb) : 0u;
         cfg.ringCapacityFrames = ringCapacityFrames > 0
             ? static_cast<uint32_t>(ringCapacityFrames)
+            : 16384u;
+        cfg.enablePlayback = (enablePlayback == JNI_TRUE);
+        cfg.playbackRingCapacityFrames = playbackRingCapacityFrames > 0
+            ? static_cast<uint32_t>(playbackRingCapacityFrames)
             : 16384u;
 
         auto session = std::make_shared<tonex::uac2::Uac2CaptureSession>();
@@ -255,6 +262,95 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeReadSamples(
     }
 }
 
+JNIEXPORT jint JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeWritePlaybackSamples(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jfloatArray floatBuffer,
+    jint offsetFloats,
+    jint numFrames) {
+    try {
+        if (offsetFloats < 0 || numFrames < 0) {
+            return -1;
+        }
+
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            return -1;
+        }
+        if (!session->isPlaybackEnabled()) {
+            return 0;
+        }
+
+        // Clean end-of-playback marker when numFrames == 0 (floatBuffer may be null or empty)
+        if (numFrames == 0) {
+            session->writePlaybackSamples(nullptr, 0u);
+            return 0;
+        }
+
+        if (session->isStoppedOrDisconnected()) {
+            return -1;
+        }
+
+        if (floatBuffer == nullptr) {
+            return -1;
+        }
+
+        const uint8_t channels = session->playbackChannels();
+        if (channels == 0) {
+            return 0;
+        }
+
+        const jsize arrayLen = env->GetArrayLength(floatBuffer);
+        if (offsetFloats >= arrayLen) {
+            return 0;
+        }
+
+        const size_t availFloats = static_cast<size_t>(arrayLen - offsetFloats);
+        const size_t maxFitFrames = availFloats / static_cast<size_t>(channels);
+        const size_t targetFrames = std::min(static_cast<size_t>(numFrames), maxFitFrames);
+        if (targetFrames == 0) {
+            return 0;
+        }
+
+        float tmp[kJniReadChunkFloats];
+        const size_t chunkMaxFrames = kJniReadChunkFloats / static_cast<size_t>(channels);
+        if (chunkMaxFrames == 0) {
+            return 0;
+        }
+
+        size_t totalFramesWritten = 0;
+        jsize srcOffset = offsetFloats;
+
+        while (totalFramesWritten < targetFrames) {
+            const size_t wantFrames = std::min(targetFrames - totalFramesWritten, chunkMaxFrames);
+            const jsize wantFloats = static_cast<jsize>(wantFrames * static_cast<size_t>(channels));
+            env->GetFloatArrayRegion(floatBuffer, srcOffset, wantFloats, tmp);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return -1;
+            }
+            const size_t wroteFrames = session->writePlaybackSamples(tmp, wantFrames);
+            if (wroteFrames == 0) {
+                if (totalFramesWritten == 0 && session->isStoppedOrDisconnected()) {
+                    return -1;
+                }
+                break;
+            }
+            srcOffset += static_cast<jsize>(wroteFrames * static_cast<size_t>(channels));
+            totalFramesWritten += wroteFrames;
+            if (wroteFrames < wantFrames) {
+                break;
+            }
+        }
+
+        return static_cast<jint>(totalFramesWritten);
+    } catch (...) {
+        return -1;
+    }
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_tonex_uac2_NativeUac2Bridge_nativeGetCaptureStats(
     JNIEnv* env,
@@ -262,7 +358,11 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeGetCaptureStats(
     jlong sessionHandle,
     jlongArray outStats) {
     try {
-        if (outStats == nullptr || env->GetArrayLength(outStats) < kCaptureStatsFieldCount) {
+        if (outStats == nullptr) {
+            return JNI_FALSE;
+        }
+        const jsize arrayLen = env->GetArrayLength(outStats);
+        if (arrayLen < kLegacyCaptureStatsFieldCount) {
             return JNI_FALSE;
         }
 
@@ -285,9 +385,18 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeGetCaptureStats(
             static_cast<jlong>(s.running ? 1 : 0),
             static_cast<jlong>(s.disconnected ? 1 : 0),
             static_cast<jlong>(s.lastErrorCode),
+            static_cast<jlong>(s.playbackEnabled ? 1 : 0),
+            static_cast<jlong>(s.playbackFramesWritten),
+            static_cast<jlong>(s.playbackUnderruns),
+            static_cast<jlong>(s.playbackRingAvailableFrames),
+            static_cast<jlong>(s.feedbackRateMilliHz),
+            static_cast<jlong>(s.playbackPacketsOk),
+            static_cast<jlong>(s.playbackPacketErrors),
+            static_cast<jlong>(s.feedbackPacketsOk),
         };
 
-        env->SetLongArrayRegion(outStats, 0, kCaptureStatsFieldCount, vals);
+        const jsize copyCount = std::min(arrayLen, kCaptureStatsFieldCount);
+        env->SetLongArrayRegion(outStats, 0, copyCount, vals);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             return JNI_FALSE;

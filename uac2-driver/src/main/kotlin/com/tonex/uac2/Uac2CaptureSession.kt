@@ -7,13 +7,13 @@ import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Manages the lifetime of a live native UAC2 ISO IN capture session paired with its
- * Android [UsbDeviceConnection].
+ * Manages the lifetime of a live native UAC2 full-duplex (ISO IN + optional ISO OUT + Feedback)
+ * session paired with its Android [UsbDeviceConnection].
  *
  * Lifetime invariant:
  * - [connection] stays open for the entire duration of native streaming.
- * - [stop] / [close] ALWAYS stops the native engine (cancelling URBs, joining the USB event
- *   thread, calling `libusb_close()` and `libusb_exit()`) BEFORE closing [connection].
+ * - [stop] / [close] ALWAYS stops the native engine (cancelling all URB pools, joining the USB
+ *   event thread, calling `libusb_close()` and `libusb_exit()`) BEFORE closing [connection].
  * - Calling [stop] / [close] multiple times or concurrently is safe and idempotent.
  */
 class Uac2CaptureSession internal constructor(
@@ -37,8 +37,14 @@ class Uac2CaptureSession internal constructor(
     val channels: Int
         get() = streamInfo.channels
 
+    val isPlaybackEnabled: Boolean
+        get() = streamInfo.playbackEnabled
+
+    val playbackChannels: Int
+        get() = if (streamInfo.playbackEnabled) streamInfo.playbackChannels else 0
+
     /**
-     * Pulls up to [maxFrames] interleaved float32 frames from the native lock-free SPSC ring buffer.
+     * Pulls up to [maxFrames] interleaved float32 frames from the native capture SPSC ring buffer.
      * Returns number of frames read (>= 0), or -1 if the session has been closed.
      */
     fun readSamples(
@@ -56,6 +62,43 @@ class Uac2CaptureSession internal constructor(
     }
 
     /**
+     * Pushes up to [numFrames] interleaved float32 frames into the native playback SPSC ring buffer
+     * without blocking. Returns the number of frames accepted (>= 0), or -1 if the session has
+     * been closed.
+     *
+     * Note: callers should maintain a single active playback producer at a time (e.g., WAV player,
+     * test tone generator, or monitor thru).
+     */
+    fun writePlaybackSamples(
+        inInterleaved: FloatArray,
+        numFrames: Int,
+        offsetFloats: Int = 0,
+    ): Int {
+        if (stopping.get()) return -1
+        if (!streamInfo.playbackEnabled) return 0
+        return NativeUac2Bridge.writePlaybackSamples(
+            sessionHandle = sessionHandle,
+            floatBuffer = inInterleaved,
+            offsetFloats = offsetFloats,
+            numFrames = numFrames,
+        )
+    }
+
+    /**
+     * Signals clean end-of-playback so remaining queued frames drain smoothly into silence
+     * without counting a spurious underrun event.
+     */
+    fun finishPlayback() {
+        if (stopping.get() || !streamInfo.playbackEnabled) return
+        NativeUac2Bridge.writePlaybackSamples(
+            sessionHandle = sessionHandle,
+            floatBuffer = EMPTY_FLOAT_ARRAY,
+            offsetFloats = 0,
+            numFrames = 0,
+        )
+    }
+
+    /**
      * Reads a lock-free telemetry snapshot into [scratch] (length >= [Uac2CaptureStats.STATS_ARRAY_SIZE]).
      * Returns null if the session is already closed.
      */
@@ -68,7 +111,7 @@ class Uac2CaptureSession internal constructor(
     }
 
     /**
-     * Stops native capture cleanly, joins the native USB event thread, tears down libusb,
+     * Stops native streaming cleanly, joins the native USB event thread, tears down libusb,
      * and then closes the Android [UsbDeviceConnection]. Safe to call from any thread;
      * concurrent callers block until teardown has completed. Prefer invoking off the main
      * thread (e.g. `Dispatchers.IO`) so UI never blocks during drain.
@@ -80,7 +123,7 @@ class Uac2CaptureSession internal constructor(
             try {
                 NativeUac2Bridge.stopCapture(sessionHandle)
             } catch (t: Throwable) {
-                Log.e(TAG, "Error stopping native UAC2 capture session $sessionHandle", t)
+                Log.e(TAG, "Error stopping native UAC2 session $sessionHandle", t)
             } finally {
                 // ONLY close the Android FD after native libusb_close() & libusb_exit() have completed.
                 runCatching { connection.close() }
@@ -96,5 +139,6 @@ class Uac2CaptureSession internal constructor(
 
     companion object {
         private const val TAG = "Uac2CaptureSession"
+        private val EMPTY_FLOAT_ARRAY = FloatArray(0)
     }
 }

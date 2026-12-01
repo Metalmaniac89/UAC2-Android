@@ -33,7 +33,10 @@ constexpr uint8_t kUac2ReqRange = 0x02;
 constexpr uint8_t kUac2FuMuteControl = 0x01;
 constexpr uint8_t kUac2FuVolumeControl = 0x02;
 constexpr size_t kMaxClockRangeBufBytes = 4096;
-constexpr size_t kDecodeStackFloats = 1024; // 4 KB stack scratch buffer in ISO callback
+constexpr size_t kDecodeStackFloats = 1024;   // 4 KB stack scratch buffer in ISO IN callback
+constexpr size_t kPlaybackStackFloats = 1024; // 4 KB stack scratch buffer in ISO OUT callback
+constexpr uint32_t kNumFeedbackUrbs = 4;
+constexpr uint32_t kPacketsPerFeedbackUrb = 4;
 constexpr int kMaxCancelDrainMs = 500;
 
 uint16_t readU16Le(const uint8_t* p) {
@@ -174,6 +177,43 @@ const Uac2CapturePath* selectBestCapturePath(const Uac2ParsedConfig& config) {
         if (score > bestScore) {
             bestScore = score;
             best = &cp;
+        }
+    }
+    return best;
+}
+
+const Uac2PlaybackPath* selectBestPlaybackPath(
+    const Uac2ParsedConfig& config,
+    uint8_t requiredAcInterface,
+    uint8_t captureAsInterface,
+    uint8_t preferredClockSourceId) {
+    const Uac2PlaybackPath* best = nullptr;
+    int bestScore = -1;
+    for (const auto& pp : config.playbackPaths) {
+        const PcmFormat fmt = detectPcmFormat(pp.subslotSize, pp.bitResolution);
+        if (fmt == PcmFormat::Unknown || pp.channels == 0 || pp.channels > 8 ||
+            pp.maxPacketSize == 0 || pp.endpointAddress == 0) {
+            continue;
+        }
+        // Full-duplex session claims a single AC interface and distinct AS IN / AS OUT interfaces.
+        if (pp.audioControlInterface != requiredAcInterface ||
+            pp.audioStreamingInterface == captureAsInterface) {
+            continue;
+        }
+        const size_t frameBytes = bytesPerSample(fmt) * static_cast<size_t>(pp.channels);
+        const size_t pktBytes = static_cast<size_t>(pp.maxPacketSize) *
+                                static_cast<size_t>(std::max<uint8_t>(1, pp.transactionsPerMicroframe));
+        if (frameBytes == 0 || pktBytes < frameBytes) {
+            continue;
+        }
+        int score = 0;
+        if (preferredClockSourceId != 0 && pp.resolvedClockSourceId == preferredClockSourceId) score += 100;
+        if (pp.channels == 2) score += 50;
+        if (pp.hasFeedbackEndpoint && pp.feedbackMaxPacketSize >= 3) score += 30;
+        score += static_cast<int>(pp.bitResolution);
+        if (score > bestScore) {
+            bestScore = score;
+            best = &pp;
         }
     }
     return best;
@@ -397,16 +437,16 @@ bool configureFeatureUnitBestEffort(
 }
 
 void elevateAudioThreadPriority() {
-    pthread_setname_np(pthread_self(), "uac2-iso-in");
+    pthread_setname_np(pthread_self(), "uac2-iso-io");
     // Try Android THREAD_PRIORITY_URGENT_AUDIO (-19), falling back gently if restricted.
     const int targets[] = {-19, -16, -10, -8};
     for (int prio : targets) {
         if (setpriority(PRIO_PROCESS, 0, prio) == 0) {
-            UAC2_LOGI("USB ISO IN event thread priority set to nice=%d", prio);
+            UAC2_LOGI("USB ISO I/O event thread priority set to nice=%d", prio);
             return;
         }
     }
-    UAC2_LOGW("Could not elevate USB ISO IN thread priority (continuing with default nice)");
+    UAC2_LOGW("Could not elevate USB ISO I/O thread priority (continuing with default nice)");
 }
 
 } // namespace
@@ -435,6 +475,8 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         }
         teardownUsbResourcesLocked();
     }
+    disconnected_.store(false, std::memory_order_relaxed);
+    stopRequested_.store(false, std::memory_order_relaxed);
 
     Uac2CaptureStreamInfo info;
     std::string err;
@@ -540,10 +582,61 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     asInInterface_ = path->audioStreamingInterface;
     activeAltSetting_ = path->activeAltSetting;
     endpointAddress_ = path->endpointAddress;
+    captureInterval_ = path->interval;
     channels_ = path->channels;
     pcmFormat_ = pcmFmt;
     packetSizeBytes_ = static_cast<uint16_t>(
         path->maxPacketSize * std::max<uint8_t>(1, path->transactionsPerMicroframe));
+
+    // Reset playback state before resolving optional full-duplex playback path
+    playbackEnabled_ = false;
+    asOutInterface_ = 0;
+    playbackAltSetting_ = 0;
+    playbackEndpointAddress_ = 0;
+    playbackInterval_ = 0;
+    playbackChannels_ = 0;
+    playbackSubslotSize_ = 0;
+    playbackBitResolution_ = 0;
+    playbackPcmFormat_ = PcmFormat::Unknown;
+    playbackPacketSizeBytes_ = 0;
+    playbackPacketsPerUrb_ = 0;
+    hasFeedbackEndpoint_ = false;
+    feedbackEndpointAddress_ = 0;
+    feedbackPacketSizeBytes_ = 0;
+    feedbackInterval_ = 0;
+    feedbackPacketsPerUrb_ = 0;
+    playbackHadAudio_ = false;
+    asOutDetached_ = false;
+    asOutClaimed_ = false;
+
+    const Uac2PlaybackPath* playbackPath = config.enablePlayback
+        ? selectBestPlaybackPath(parsedConfig, acInterface_, asInInterface_, path->resolvedClockSourceId)
+        : nullptr;
+    if (playbackPath) {
+        const PcmFormat outFmt = detectPcmFormat(playbackPath->subslotSize, playbackPath->bitResolution);
+        if (outFmt != PcmFormat::Unknown) {
+            playbackEnabled_ = true;
+            asOutInterface_ = playbackPath->audioStreamingInterface;
+            playbackAltSetting_ = playbackPath->activeAltSetting;
+            playbackEndpointAddress_ = playbackPath->endpointAddress;
+            playbackInterval_ = playbackPath->interval;
+            playbackChannels_ = playbackPath->channels;
+            playbackSubslotSize_ = playbackPath->subslotSize;
+            playbackBitResolution_ = playbackPath->bitResolution;
+            playbackPcmFormat_ = outFmt;
+            playbackPacketSizeBytes_ = static_cast<uint16_t>(
+                playbackPath->maxPacketSize *
+                std::max<uint8_t>(1, playbackPath->transactionsPerMicroframe));
+            if (playbackPath->hasFeedbackEndpoint &&
+                playbackPath->feedbackEndpointAddress != 0 &&
+                playbackPath->feedbackMaxPacketSize >= 3u) {
+                hasFeedbackEndpoint_ = true;
+                feedbackEndpointAddress_ = playbackPath->feedbackEndpointAddress;
+                feedbackPacketSizeBytes_ = playbackPath->feedbackMaxPacketSize;
+                feedbackInterval_ = playbackPath->feedbackInterval;
+            }
+        }
+    }
 
     UAC2_LOGI("Resolved UAC2 capture path: AC=%u AS_IN=%u alt=%u EP=0x%02x pkt=%uB %uch %s clock=%u fu=%u",
               static_cast<unsigned>(acInterface_),
@@ -555,8 +648,25 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
               pcmFormatName(pcmFormat_),
               static_cast<unsigned>(path->resolvedClockSourceId),
               static_cast<unsigned>(path->featureUnitId));
+    if (playbackEnabled_ && playbackPath) {
+        UAC2_LOGI("Resolved UAC2 playback path: AS_OUT=%u alt=%u EP=0x%02x pkt=%uB %uch %s(%u-bit) fb=%d(0x%02x/%uB/int=%u) clock=%u fu=%u",
+                  static_cast<unsigned>(asOutInterface_),
+                  static_cast<unsigned>(playbackAltSetting_),
+                  static_cast<unsigned>(playbackEndpointAddress_),
+                  static_cast<unsigned>(playbackPacketSizeBytes_),
+                  static_cast<unsigned>(playbackChannels_),
+                  pcmFormatName(playbackPcmFormat_),
+                  static_cast<unsigned>(playbackBitResolution_),
+                  hasFeedbackEndpoint_ ? 1 : 0,
+                  static_cast<unsigned>(feedbackEndpointAddress_),
+                  static_cast<unsigned>(feedbackPacketSizeBytes_),
+                  static_cast<unsigned>(feedbackInterval_),
+                  static_cast<unsigned>(playbackPath->resolvedClockSourceId),
+                  static_cast<unsigned>(playbackPath->featureUnitId));
+    }
 
-    // Detach kernel drivers & claim ONLY AC and AS IN interfaces (leave CDC-ACM & Playback untouched).
+    // Detach kernel drivers & claim ONLY AC, AS IN, and (when full-duplex) AS OUT interfaces.
+    // CDC-ACM interfaces (0 & 1 on TONEX Plug) are left completely untouched.
     if (!detachAndClaimInterface(handle, acInterface_, acDetached_, acClaimed_, err)) {
         info.errorMessage = err;
         UAC2_LOGE("startCapture: %s", err.c_str());
@@ -573,11 +683,22 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         }
     }
 
-    // 1. Clean idle baseline: SET_INTERFACE(asInInterface, 0)
+    if (playbackEnabled_ && asOutInterface_ != acInterface_ && asOutInterface_ != asInInterface_) {
+        std::string outErr;
+        if (!detachAndClaimInterface(handle, asOutInterface_, asOutDetached_, asOutClaimed_, outErr)) {
+            UAC2_LOGW("Could not claim AS OUT iface %u (%s); continuing capture-only",
+                      static_cast<unsigned>(asOutInterface_),
+                      outErr.c_str());
+            playbackEnabled_ = false;
+            hasFeedbackEndpoint_ = false;
+        }
+    }
+
+    // 1. Clean idle baseline: SET_INTERFACE(asInInterface, 0) and SET_INTERFACE(asOutInterface, 0)
     const int alt0Rc = libusb_set_interface_alt_setting(handle, asInInterface_, 0);
     if (alt0Rc == LIBUSB_ERROR_NO_DEVICE) {
         disconnected_.store(true, std::memory_order_release);
-        info.errorMessage = "Device disconnected during SET_INTERFACE(alt=0)";
+        info.errorMessage = "Device disconnected during SET_INTERFACE(AS_IN, alt=0)";
         teardownUsbResourcesLocked();
         return info;
     }
@@ -585,6 +706,21 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         UAC2_LOGW("SET_INTERFACE(iface=%u, alt=0) returned %s (continuing)",
                   static_cast<unsigned>(asInInterface_),
                   libusb_error_name(alt0Rc));
+    }
+
+    if (playbackEnabled_) {
+        const int outAlt0Rc = libusb_set_interface_alt_setting(handle, asOutInterface_, 0);
+        if (outAlt0Rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            info.errorMessage = "Device disconnected during SET_INTERFACE(AS_OUT, alt=0)";
+            teardownUsbResourcesLocked();
+            return info;
+        }
+        if (outAlt0Rc != LIBUSB_SUCCESS) {
+            UAC2_LOGW("SET_INTERFACE(AS_OUT iface=%u, alt=0) returned %s (continuing)",
+                      static_cast<unsigned>(asOutInterface_),
+                      libusb_error_name(outAlt0Rc));
+        }
     }
 
     // 2. Clock Source sample rate negotiation & verification
@@ -705,21 +841,69 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         }
     }
 
-    // 3. Feature Unit: best-effort unmute & 0 dB volume
-    if (path->featureUnitId != 0) {
-        const Uac2FeatureUnit* fuDesc = findFeatureUnit(parsedConfig, acInterface_, path->featureUnitId);
-        if (!configureFeatureUnitBestEffort(handle, acInterface_, path->featureUnitId, channels_, fuDesc)) {
+    // If playback uses a distinct programmable Clock Source (not shared with capture), configure it too.
+    if (playbackEnabled_ && playbackPath &&
+        playbackPath->resolvedClockSourceId != 0 &&
+        playbackPath->resolvedClockSourceId != path->resolvedClockSourceId &&
+        playbackPath->clockSourceProgrammable) {
+        const uint16_t pbClockIndex = static_cast<uint16_t>(
+            (static_cast<uint16_t>(playbackPath->resolvedClockSourceId) << 8) | acInterface_);
+        uint8_t freqBuf[4] = {};
+        writeU32Le(freqBuf, actualSampleRateHz);
+        const int pbClkRc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>(kUac2CsSamFreqControl << 8),
+            pbClockIndex,
+            freqBuf,
+            sizeof(freqBuf),
+            kControlTimeoutMs);
+        if (pbClkRc == LIBUSB_ERROR_NO_DEVICE) {
             disconnected_.store(true, std::memory_order_release);
-            info.errorMessage = "Device disconnected during Feature Unit configuration";
+            info.errorMessage = "Device disconnected during playback Clock Source SET_CUR";
             teardownUsbResourcesLocked();
             return info;
         }
     }
 
-    // 4. Activate ISO IN alt setting (e.g. alt 1)
+    // 3. Feature Units: best-effort unmute & 0 dB volume for capture (FU 2) and playback (FU 5)
+    if (path->featureUnitId != 0) {
+        const Uac2FeatureUnit* fuDesc = findFeatureUnit(parsedConfig, acInterface_, path->featureUnitId);
+        if (!configureFeatureUnitBestEffort(handle, acInterface_, path->featureUnitId, channels_, fuDesc)) {
+            disconnected_.store(true, std::memory_order_release);
+            info.errorMessage = "Device disconnected during capture Feature Unit configuration";
+            teardownUsbResourcesLocked();
+            return info;
+        }
+    }
+    if (playbackEnabled_ && playbackPath &&
+        playbackPath->featureUnitId != 0 &&
+        playbackPath->featureUnitId != path->featureUnitId) {
+        const Uac2FeatureUnit* fuOutDesc = findFeatureUnit(
+            parsedConfig,
+            acInterface_,
+            playbackPath->featureUnitId);
+        if (!configureFeatureUnitBestEffort(
+                handle,
+                acInterface_,
+                playbackPath->featureUnitId,
+                playbackChannels_,
+                fuOutDesc)) {
+            disconnected_.store(true, std::memory_order_release);
+            info.errorMessage = "Device disconnected during playback Feature Unit configuration";
+            teardownUsbResourcesLocked();
+            return info;
+        }
+    }
+
+    // 4. Activate ISO IN alt setting (e.g. iface 3, alt 1) and ISO OUT alt setting (e.g. iface 4, alt 1)
     const int altActiveRc = libusb_set_interface_alt_setting(handle, asInInterface_, activeAltSetting_);
     if (altActiveRc != LIBUSB_SUCCESS) {
-        info.errorMessage = "SET_INTERFACE(iface=" + std::to_string(asInInterface_) +
+        if (altActiveRc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+        }
+        info.errorMessage = "SET_INTERFACE(AS_IN iface=" + std::to_string(asInInterface_) +
                             ", alt=" + std::to_string(activeAltSetting_) + ") failed: " +
                             libusb_error_name(altActiveRc);
         UAC2_LOGE("startCapture: %s", info.errorMessage.c_str());
@@ -727,7 +911,25 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         return info;
     }
 
-    // 5. Initialize lock-free SPSC ring buffer & URB pool
+    if (playbackEnabled_) {
+        const int outAltRc = libusb_set_interface_alt_setting(handle, asOutInterface_, playbackAltSetting_);
+        if (outAltRc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            info.errorMessage = "Device disconnected during SET_INTERFACE(AS_OUT)";
+            teardownUsbResourcesLocked();
+            return info;
+        }
+        if (outAltRc != LIBUSB_SUCCESS) {
+            UAC2_LOGW("SET_INTERFACE(AS_OUT iface=%u, alt=%u) failed (%s); continuing capture-only",
+                      static_cast<unsigned>(asOutInterface_),
+                      static_cast<unsigned>(playbackAltSetting_),
+                      libusb_error_name(outAltRc));
+            playbackEnabled_ = false;
+            hasFeedbackEndpoint_ = false;
+        }
+    }
+
+    // 5. Initialize lock-free SPSC ring buffers, feedback pacer, and URB pools
     const uint32_t numUrbs = std::clamp<uint32_t>(config.numUrbs == 0 ? 12u : config.numUrbs, 4u, 32u);
     const bool isHighOrSuperSpeed =
         (usbSpeedVal == LIBUSB_SPEED_HIGH ||
@@ -741,7 +943,7 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
 
     const size_t requestedRingFrames = config.ringCapacityFrames == 0 ? 16384u : config.ringCapacityFrames;
     if (!ring_.init(requestedRingFrames, channels_)) {
-        info.errorMessage = "Failed to initialize SPSC audio ring buffer";
+        info.errorMessage = "Failed to initialize capture SPSC audio ring buffer";
         teardownUsbResourcesLocked();
         return info;
     }
@@ -755,7 +957,7 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         slot.buffer.assign(urbBufBytes, 0);
         slot.transfer = libusb_alloc_transfer(static_cast<int>(packetsPerUrb_));
         if (!slot.transfer) {
-            info.errorMessage = "libusb_alloc_transfer failed";
+            info.errorMessage = "libusb_alloc_transfer (ISO IN) failed";
             teardownUsbResourcesLocked();
             return info;
         }
@@ -772,10 +974,88 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         libusb_set_iso_packet_lengths(slot.transfer, packetSizeBytes_);
     }
 
+    outUrbs_.clear();
+    fbUrbs_.clear();
+    if (playbackEnabled_ && playbackPath) {
+        const size_t reqPbRingFrames =
+            config.playbackRingCapacityFrames == 0 ? 16384u : config.playbackRingCapacityFrames;
+        if (!playbackRing_.init(reqPbRingFrames, playbackChannels_)) {
+            info.errorMessage = "Failed to initialize playback SPSC audio ring buffer";
+            teardownUsbResourcesLocked();
+            return info;
+        }
+
+        const size_t outFrameBytes =
+            bytesPerSample(playbackPcmFormat_) * static_cast<size_t>(playbackChannels_);
+        const uint32_t maxOutFramesPerPacket =
+            static_cast<uint32_t>(playbackPacketSizeBytes_ / outFrameBytes);
+        feedbackPacer_.init(
+            actualSampleRateHz,
+            isHighOrSuperSpeed,
+            playbackPath->interval,
+            maxOutFramesPerPacket);
+
+        playbackPacketsPerUrb_ = packetsPerUrb_;
+        const size_t outUrbBufBytes =
+            static_cast<size_t>(playbackPacketSizeBytes_) * static_cast<size_t>(playbackPacketsPerUrb_);
+        outUrbs_.resize(numUrbs);
+        for (auto& slot : outUrbs_) {
+            slot.session = this;
+            slot.inFlight = false;
+            slot.buffer.assign(outUrbBufBytes, 0);
+            slot.transfer = libusb_alloc_transfer(static_cast<int>(playbackPacketsPerUrb_));
+            if (!slot.transfer) {
+                info.errorMessage = "libusb_alloc_transfer (ISO OUT) failed";
+                teardownUsbResourcesLocked();
+                return info;
+            }
+            libusb_fill_iso_transfer(
+                slot.transfer,
+                handle,
+                playbackEndpointAddress_,
+                slot.buffer.data(),
+                static_cast<int>(slot.buffer.size()),
+                static_cast<int>(playbackPacketsPerUrb_),
+                &Uac2CaptureSession::isoOutTransferCallback,
+                &slot,
+                0);
+        }
+
+        if (hasFeedbackEndpoint_) {
+            feedbackPacketsPerUrb_ = kPacketsPerFeedbackUrb;
+            const size_t fbUrbBufBytes =
+                static_cast<size_t>(feedbackPacketSizeBytes_) * static_cast<size_t>(feedbackPacketsPerUrb_);
+            fbUrbs_.resize(kNumFeedbackUrbs);
+            for (auto& slot : fbUrbs_) {
+                slot.session = this;
+                slot.inFlight = false;
+                slot.buffer.assign(fbUrbBufBytes, 0);
+                slot.transfer = libusb_alloc_transfer(static_cast<int>(feedbackPacketsPerUrb_));
+                if (!slot.transfer) {
+                    info.errorMessage = "libusb_alloc_transfer (ISO Feedback) failed";
+                    teardownUsbResourcesLocked();
+                    return info;
+                }
+                libusb_fill_iso_transfer(
+                    slot.transfer,
+                    handle,
+                    feedbackEndpointAddress_,
+                    slot.buffer.data(),
+                    static_cast<int>(slot.buffer.size()),
+                    static_cast<int>(feedbackPacketsPerUrb_),
+                    &Uac2CaptureSession::isoFeedbackTransferCallback,
+                    &slot,
+                    0);
+                libusb_set_iso_packet_lengths(slot.transfer, feedbackPacketSizeBytes_);
+            }
+        }
+    }
+
     // Reset atomic telemetry
     stopRequested_.store(false, std::memory_order_relaxed);
     disconnected_.store(false, std::memory_order_relaxed);
     running_.store(true, std::memory_order_relaxed);
+    playbackProducerActive_.store(false, std::memory_order_relaxed);
     inFlightCount_.store(0, std::memory_order_relaxed);
     lastErrorCode_.store(0, std::memory_order_relaxed);
     totalFramesCaptured_.store(0, std::memory_order_relaxed);
@@ -783,29 +1063,40 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     totalPacketsEmpty_.store(0, std::memory_order_relaxed);
     totalPacketErrors_.store(0, std::memory_order_relaxed);
     totalTransferErrors_.store(0, std::memory_order_relaxed);
+    playbackFramesWritten_.store(0, std::memory_order_relaxed);
+    playbackUnderruns_.store(0, std::memory_order_relaxed);
+    playbackPacketsOk_.store(0, std::memory_order_relaxed);
+    playbackPacketErrors_.store(0, std::memory_order_relaxed);
+    feedbackPacketsOk_.store(0, std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> slock(startMutex_);
         startSignaled_ = false;
         startSubmittedCount_ = 0;
+        startOutSubmittedCount_ = 0;
+        startFbSubmittedCount_ = 0;
         startFirstError_ = LIBUSB_SUCCESS;
     }
 
     // 6. Launch dedicated USB event thread and wait for initial URB pool submission
     usbThread_ = std::thread(&Uac2CaptureSession::usbThreadMain, this);
 
-    int submitted = 0;
+    int submittedIn = 0;
+    int submittedOut = 0;
+    int submittedFb = 0;
     int firstErr = LIBUSB_SUCCESS;
     {
         std::unique_lock<std::mutex> slock(startMutex_);
         startCv_.wait(slock, [this]() { return startSignaled_; });
-        submitted = startSubmittedCount_;
+        submittedIn = startSubmittedCount_;
+        submittedOut = startOutSubmittedCount_;
+        submittedFb = startFbSubmittedCount_;
         firstErr = startFirstError_;
     }
 
-    if (submitted <= 0 || disconnected_.load(std::memory_order_acquire)) {
+    if (submittedIn <= 0 || disconnected_.load(std::memory_order_acquire)) {
         info.errorMessage = disconnected_.load(std::memory_order_acquire)
-            ? std::string("Device disconnected while submitting initial ISO IN URBs")
+            ? std::string("Device disconnected while submitting initial ISO URBs")
             : std::string("Failed to submit initial ISO IN URBs: ") + libusb_error_name(firstErr);
         UAC2_LOGE("startCapture: %s", info.errorMessage.c_str());
         stopRequested_.store(true, std::memory_order_release);
@@ -834,32 +1125,127 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     info.ringCapacityFrames = static_cast<uint32_t>(ring_.capacityFrames());
     info.pcmFormat = pcmFormatName(pcmFormat_);
 
-    UAC2_LOGI("Capture started: %u Hz %uch %s, %d/%u URBs x %u pkts (%u B/pkt), ring=%u frames",
+    info.playbackEnabled = playbackEnabled_;
+    if (playbackEnabled_) {
+        info.asOutInterface = asOutInterface_;
+        info.playbackAltSetting = playbackAltSetting_;
+        info.playbackEndpointAddress = playbackEndpointAddress_;
+        info.playbackPacketSizeBytes = playbackPacketSizeBytes_;
+        info.playbackChannels = playbackChannels_;
+        info.playbackSubslotSize = playbackSubslotSize_;
+        info.playbackBitResolution = playbackBitResolution_;
+        info.playbackRingCapacityFrames = static_cast<uint32_t>(playbackRing_.capacityFrames());
+        info.playbackPcmFormat = pcmFormatName(playbackPcmFormat_);
+        info.hasFeedbackEndpoint = hasFeedbackEndpoint_ && (submittedFb > 0);
+        info.feedbackEndpointAddress = feedbackEndpointAddress_;
+        info.feedbackPacketSizeBytes = feedbackPacketSizeBytes_;
+        info.feedbackInterval = feedbackInterval_;
+    }
+
+    UAC2_LOGI("Stream started (%s): %u Hz %uch %s, IN=%d/%u OUT=%d/%zu FB=%d/%zu URBs x %u pkts",
+              playbackEnabled_ ? "FULL-DUPLEX" : "CAPTURE-ONLY",
               info.sampleRateHz,
               static_cast<unsigned>(info.channels),
               info.pcmFormat.c_str(),
-              submitted,
+              submittedIn,
               numUrbs,
-              packetsPerUrb_,
-              static_cast<unsigned>(packetSizeBytes_),
-              info.ringCapacityFrames);
+              submittedOut,
+              outUrbs_.size(),
+              submittedFb,
+              fbUrbs_.size(),
+              packetsPerUrb_);
     return info;
+}
+
+void Uac2CaptureSession::fillPlaybackTransfer(UrbSlot& slot, libusb_transfer* transfer) noexcept {
+    // STRICT REAL-TIME PATH: ZERO heap allocations, ZERO mutex locks, ZERO JNI, ZERO logging!
+    const size_t ch = static_cast<size_t>(playbackChannels_);
+    const size_t frameBytes = bytesPerSample(playbackPcmFormat_) * ch;
+    const size_t maxChunkFrames = (ch > 0) ? (kPlaybackStackFloats / ch) : 0u;
+    if (frameBytes == 0 || maxChunkFrames == 0 || !transfer) {
+        return;
+    }
+
+    const int numPackets = transfer->num_iso_packets;
+    size_t totalFrames = 0;
+    size_t totalBytes = 0;
+    const size_t bufCapacity = slot.buffer.size();
+
+    for (int i = 0; i < numPackets; ++i) {
+        uint32_t pktFrames = feedbackPacer_.nextPacketFrames();
+        size_t pktBytes = static_cast<size_t>(pktFrames) * frameBytes;
+        if (pktBytes > static_cast<size_t>(playbackPacketSizeBytes_)) {
+            pktFrames = static_cast<uint32_t>(playbackPacketSizeBytes_ / frameBytes);
+            pktBytes = static_cast<size_t>(pktFrames) * frameBytes;
+        }
+        if (totalBytes + pktBytes > bufCapacity) {
+            pktFrames = static_cast<uint32_t>((bufCapacity - totalBytes) / frameBytes);
+            pktBytes = static_cast<size_t>(pktFrames) * frameBytes;
+        }
+        transfer->iso_packet_desc[i].length = static_cast<unsigned int>(pktBytes);
+        totalFrames += pktFrames;
+        totalBytes += pktBytes;
+    }
+    transfer->length = static_cast<int>(totalBytes);
+
+    float scratch[kPlaybackStackFloats];
+    uint8_t* dst = slot.buffer.data();
+    size_t framesLeft = totalFrames;
+    bool ranShort = false;
+
+    while (framesLeft > 0) {
+        const size_t want = std::min(framesLeft, maxChunkFrames);
+        const size_t got = playbackRing_.readFrames(scratch, want);
+        if (got > 0) {
+            const size_t dstBytes = got * frameBytes;
+            encodeFloatToPcm(
+                scratch,
+                got,
+                playbackPcmFormat_,
+                playbackChannels_,
+                playbackBitResolution_,
+                dst,
+                dstBytes);
+            dst += dstBytes;
+            framesLeft -= got;
+            playbackHadAudio_ = true;
+        }
+        if (got < want) {
+            // Playback ring is now empty; zero-fill all remaining frames in this URB cleanly.
+            std::memset(dst, 0, framesLeft * frameBytes);
+            framesLeft = 0;
+            ranShort = true;
+        }
+    }
+
+    if (ranShort && playbackHadAudio_) {
+        if (playbackProducerActive_.load(std::memory_order_acquire)) {
+            playbackUnderruns_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        playbackHadAudio_ = false;
+    }
 }
 
 void Uac2CaptureSession::usbThreadMain() {
     elevateAudioThreadPriority();
 
-    // Submit the entire URB pipeline from the USB event thread so every libusb transfer
+    // Submit all URB pools from the USB event thread so every libusb transfer
     // submit/cancel/callback runs single-threaded on usbThread_.
-    int submitted = 0;
+    int submittedIn = 0;
+    int submittedOut = 0;
+    int submittedFb = 0;
     int firstError = LIBUSB_SUCCESS;
+    int fbFirstError = LIBUSB_SUCCESS;
+    int outFirstError = LIBUSB_SUCCESS;
+
+    // 1. Submit ISO IN capture URB pool
     for (auto& slot : urbs_) {
         libusb_set_iso_packet_lengths(slot.transfer, packetSizeBytes_);
         slot.inFlight = true;
         inFlightCount_.fetch_add(1u, std::memory_order_acq_rel);
         const int rc = libusb_submit_transfer(slot.transfer);
         if (rc == LIBUSB_SUCCESS) {
-            ++submitted;
+            ++submittedIn;
         } else {
             slot.inFlight = false;
             inFlightCount_.fetch_sub(1u, std::memory_order_acq_rel);
@@ -874,15 +1260,84 @@ void Uac2CaptureSession::usbThreadMain() {
         }
     }
 
+    // 2. Submit ISO Feedback IN URB pool (if present & capture submission did not disconnect)
+    if (submittedIn > 0 && !stopRequested_.load(std::memory_order_acquire) &&
+        playbackEnabled_ && hasFeedbackEndpoint_) {
+        for (auto& slot : fbUrbs_) {
+            libusb_set_iso_packet_lengths(slot.transfer, feedbackPacketSizeBytes_);
+            slot.inFlight = true;
+            inFlightCount_.fetch_add(1u, std::memory_order_acq_rel);
+            const int rc = libusb_submit_transfer(slot.transfer);
+            if (rc == LIBUSB_SUCCESS) {
+                ++submittedFb;
+            } else {
+                slot.inFlight = false;
+                inFlightCount_.fetch_sub(1u, std::memory_order_acq_rel);
+                if (fbFirstError == LIBUSB_SUCCESS) {
+                    fbFirstError = rc;
+                }
+                if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                    disconnected_.store(true, std::memory_order_release);
+                    stopRequested_.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Submit ISO OUT playback URB pool (pre-filled with paced silence)
+    if (submittedIn > 0 && !stopRequested_.load(std::memory_order_acquire) && playbackEnabled_) {
+        for (auto& slot : outUrbs_) {
+            fillPlaybackTransfer(slot, slot.transfer);
+            slot.inFlight = true;
+            inFlightCount_.fetch_add(1u, std::memory_order_acq_rel);
+            const int rc = libusb_submit_transfer(slot.transfer);
+            if (rc == LIBUSB_SUCCESS) {
+                ++submittedOut;
+            } else {
+                slot.inFlight = false;
+                inFlightCount_.fetch_sub(1u, std::memory_order_acq_rel);
+                if (outFirstError == LIBUSB_SUCCESS) {
+                    outFirstError = rc;
+                }
+                if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                    disconnected_.store(true, std::memory_order_release);
+                    stopRequested_.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (submittedIn > 0 && !stopRequested_.load(std::memory_order_acquire) && playbackEnabled_) {
+        if (submittedOut <= 0) {
+            UAC2_LOGW("No ISO OUT URBs could be submitted (%s); continuing capture-only",
+                      libusb_error_name(outFirstError));
+            playbackEnabled_ = false;
+            hasFeedbackEndpoint_ = false;
+            for (auto& slot : fbUrbs_) {
+                if (slot.inFlight && slot.transfer) {
+                    libusb_cancel_transfer(slot.transfer);
+                }
+            }
+        } else if (hasFeedbackEndpoint_ && submittedFb <= 0) {
+            UAC2_LOGW("No ISO Feedback URBs could be submitted (%s); using nominal/IN-locked pacing",
+                      libusb_error_name(fbFirstError));
+            hasFeedbackEndpoint_ = false;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> slock(startMutex_);
-        startSubmittedCount_ = submitted;
+        startSubmittedCount_ = submittedIn;
+        startOutSubmittedCount_ = submittedOut;
+        startFbSubmittedCount_ = submittedFb;
         startFirstError_ = firstError;
         startSignaled_ = true;
     }
     startCv_.notify_one();
 
-    if (submitted == 0) {
+    if (inFlightCount_.load(std::memory_order_acquire) == 0) {
         running_.store(false, std::memory_order_release);
         return;
     }
@@ -890,16 +1345,22 @@ void Uac2CaptureSession::usbThreadMain() {
     bool cancelIssued = false;
     auto cancelStartTime = std::chrono::steady_clock::now();
 
-    while (inFlightCount_.load(std::memory_order_acquire) > 0) {
-        if (stopRequested_.load(std::memory_order_acquire) && !cancelIssued) {
-            for (auto& slot : urbs_) {
-                if (slot.inFlight && slot.transfer) {
-                    const int crc = libusb_cancel_transfer(slot.transfer);
-                    if (crc != LIBUSB_SUCCESS && crc != LIBUSB_ERROR_NOT_FOUND) {
-                        lastErrorCode_.store(crc, std::memory_order_relaxed);
-                    }
+    auto cancelPool = [this](std::vector<UrbSlot>& pool) {
+        for (auto& slot : pool) {
+            if (slot.inFlight && slot.transfer) {
+                const int crc = libusb_cancel_transfer(slot.transfer);
+                if (crc != LIBUSB_SUCCESS && crc != LIBUSB_ERROR_NOT_FOUND) {
+                    lastErrorCode_.store(crc, std::memory_order_relaxed);
                 }
             }
+        }
+    };
+
+    while (inFlightCount_.load(std::memory_order_acquire) > 0) {
+        if (stopRequested_.load(std::memory_order_acquire) && !cancelIssued) {
+            cancelPool(urbs_);
+            cancelPool(outUrbs_);
+            cancelPool(fbUrbs_);
             cancelIssued = true;
             cancelStartTime = std::chrono::steady_clock::now();
         }
@@ -945,6 +1406,26 @@ void Uac2CaptureSession::isoTransferCallback(libusb_transfer* transfer) noexcept
     }
 }
 
+void Uac2CaptureSession::isoOutTransferCallback(libusb_transfer* transfer) noexcept {
+    if (!transfer || !transfer->user_data) {
+        return;
+    }
+    auto* slot = static_cast<UrbSlot*>(transfer->user_data);
+    if (slot->session) {
+        slot->session->handleIsoOutCompletion(*slot, transfer);
+    }
+}
+
+void Uac2CaptureSession::isoFeedbackTransferCallback(libusb_transfer* transfer) noexcept {
+    if (!transfer || !transfer->user_data) {
+        return;
+    }
+    auto* slot = static_cast<UrbSlot*>(transfer->user_data);
+    if (slot->session) {
+        slot->session->handleIsoFeedbackCompletion(*slot, transfer);
+    }
+}
+
 void Uac2CaptureSession::handleIsoCompletion(UrbSlot& slot, libusb_transfer* transfer) noexcept {
     // STRICT REAL-TIME PATH: ZERO heap allocations, ZERO mutex locks, ZERO JNI, ZERO logging!
     slot.inFlight = false;
@@ -960,6 +1441,10 @@ void Uac2CaptureSession::handleIsoCompletion(UrbSlot& slot, libusb_transfer* tra
         uint64_t pktsOkBatch = 0;
         uint64_t pktsEmptyBatch = 0;
         uint64_t pktsErrBatch = 0;
+
+        const bool useInFallbackPacing =
+            playbackEnabled_ && !hasFeedbackEndpoint_ && frameBytes > 0 &&
+            captureInterval_ == playbackInterval_;
 
         const int numPackets = transfer->num_iso_packets;
         for (int i = 0; i < numPackets; ++i) {
@@ -980,6 +1465,13 @@ void Uac2CaptureSession::handleIsoCompletion(UrbSlot& slot, libusb_transfer* tra
                 static_cast<unsigned int>(i));
             if (!pktData || frameBytes == 0 || maxChunkFrames == 0) {
                 continue;
+            }
+
+            if (useInFallbackPacing) {
+                const uint32_t pktFrames = static_cast<uint32_t>(clampedLen / frameBytes);
+                if (pktFrames > 0) {
+                    feedbackPacer_.updateFromCaptureFallback(pktFrames);
+                }
             }
 
             size_t remainingBytes = static_cast<size_t>(clampedLen);
@@ -1057,10 +1549,157 @@ void Uac2CaptureSession::handleIsoCompletion(UrbSlot& slot, libusb_transfer* tra
     }
 }
 
+void Uac2CaptureSession::handleIsoOutCompletion(UrbSlot& slot, libusb_transfer* transfer) noexcept {
+    // STRICT REAL-TIME PATH: ZERO heap allocations, ZERO mutex locks, ZERO JNI, ZERO logging!
+    slot.inFlight = false;
+
+    const libusb_transfer_status status = transfer->status;
+    if (status == LIBUSB_TRANSFER_COMPLETED) {
+        const size_t outFrameBytes =
+            bytesPerSample(playbackPcmFormat_) * static_cast<size_t>(playbackChannels_);
+        uint64_t framesSentBatch = 0;
+        uint64_t pktsOkBatch = 0;
+        uint64_t pktsErrBatch = 0;
+
+        const int numPackets = transfer->num_iso_packets;
+        for (int i = 0; i < numPackets; ++i) {
+            const libusb_iso_packet_descriptor& pkt = transfer->iso_packet_desc[i];
+            if (pkt.status == LIBUSB_TRANSFER_COMPLETED) {
+                ++pktsOkBatch;
+                if (outFrameBytes > 0) {
+                    framesSentBatch += static_cast<uint64_t>(pkt.length / outFrameBytes);
+                }
+            } else {
+                ++pktsErrBatch;
+            }
+        }
+
+        if (framesSentBatch > 0) {
+            playbackFramesWritten_.fetch_add(framesSentBatch, std::memory_order_relaxed);
+        }
+        if (pktsOkBatch > 0) {
+            playbackPacketsOk_.fetch_add(pktsOkBatch, std::memory_order_relaxed);
+        }
+        if (pktsErrBatch > 0) {
+            playbackPacketErrors_.fetch_add(pktsErrBatch, std::memory_order_relaxed);
+        }
+    } else if (status == LIBUSB_TRANSFER_NO_DEVICE) {
+        disconnected_.store(true, std::memory_order_release);
+        stopRequested_.store(true, std::memory_order_release);
+        lastErrorCode_.store(LIBUSB_ERROR_NO_DEVICE, std::memory_order_relaxed);
+        if (eventCompletedPtr_) {
+            *eventCompletedPtr_ = 1;
+        }
+    } else if (status != LIBUSB_TRANSFER_CANCELLED) {
+        totalTransferErrors_.fetch_add(1u, std::memory_order_relaxed);
+        lastErrorCode_.store(transferStatusToLibusbError(status), std::memory_order_relaxed);
+    }
+
+    // Refill & resubmit immediately unless stopping or disconnected
+    if (!stopRequested_.load(std::memory_order_acquire) &&
+        !disconnected_.load(std::memory_order_acquire)) {
+        fillPlaybackTransfer(slot, transfer);
+        const int subRc = libusb_submit_transfer(transfer);
+        if (subRc == LIBUSB_SUCCESS) {
+            slot.inFlight = true;
+            return;
+        }
+        lastErrorCode_.store(subRc, std::memory_order_relaxed);
+        totalTransferErrors_.fetch_add(1u, std::memory_order_relaxed);
+        if (subRc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            stopRequested_.store(true, std::memory_order_release);
+            if (eventCompletedPtr_) {
+                *eventCompletedPtr_ = 1;
+            }
+        }
+    }
+
+    // Transfer retired
+    const uint32_t prev = inFlightCount_.fetch_sub(1u, std::memory_order_acq_rel);
+    if (prev <= 1u) {
+        running_.store(false, std::memory_order_release);
+        if (eventCompletedPtr_) {
+            *eventCompletedPtr_ = 1;
+        }
+    }
+}
+
+void Uac2CaptureSession::handleIsoFeedbackCompletion(UrbSlot& slot, libusb_transfer* transfer) noexcept {
+    // STRICT REAL-TIME PATH: ZERO heap allocations, ZERO mutex locks, ZERO JNI, ZERO logging!
+    slot.inFlight = false;
+
+    const libusb_transfer_status status = transfer->status;
+    if (status == LIBUSB_TRANSFER_COMPLETED) {
+        uint64_t fbOkBatch = 0;
+        const int numPackets = transfer->num_iso_packets;
+        for (int i = 0; i < numPackets; ++i) {
+            const libusb_iso_packet_descriptor& pkt = transfer->iso_packet_desc[i];
+            if (pkt.status != LIBUSB_TRANSFER_COMPLETED) {
+                continue;
+            }
+            const unsigned int clampedLen = std::min(pkt.actual_length, pkt.length);
+            if (clampedLen < 3u) {
+                continue;
+            }
+            const uint8_t* pktData = libusb_get_iso_packet_buffer_simple(
+                transfer,
+                static_cast<unsigned int>(i));
+            if (pktData && feedbackPacer_.updateFromFeedbackPacket(pktData, clampedLen)) {
+                ++fbOkBatch;
+            }
+        }
+        if (fbOkBatch > 0) {
+            feedbackPacketsOk_.fetch_add(fbOkBatch, std::memory_order_relaxed);
+        }
+    } else if (status == LIBUSB_TRANSFER_NO_DEVICE) {
+        disconnected_.store(true, std::memory_order_release);
+        stopRequested_.store(true, std::memory_order_release);
+        lastErrorCode_.store(LIBUSB_ERROR_NO_DEVICE, std::memory_order_relaxed);
+        if (eventCompletedPtr_) {
+            *eventCompletedPtr_ = 1;
+        }
+    } else if (status != LIBUSB_TRANSFER_CANCELLED) {
+        totalTransferErrors_.fetch_add(1u, std::memory_order_relaxed);
+        lastErrorCode_.store(transferStatusToLibusbError(status), std::memory_order_relaxed);
+    }
+
+    // Resubmit feedback URB immediately unless disabled, stopping, or disconnected
+    if (hasFeedbackEndpoint_ &&
+        !stopRequested_.load(std::memory_order_acquire) &&
+        !disconnected_.load(std::memory_order_acquire)) {
+        libusb_set_iso_packet_lengths(transfer, feedbackPacketSizeBytes_);
+        const int subRc = libusb_submit_transfer(transfer);
+        if (subRc == LIBUSB_SUCCESS) {
+            slot.inFlight = true;
+            return;
+        }
+        lastErrorCode_.store(subRc, std::memory_order_relaxed);
+        totalTransferErrors_.fetch_add(1u, std::memory_order_relaxed);
+        if (subRc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            stopRequested_.store(true, std::memory_order_release);
+            if (eventCompletedPtr_) {
+                *eventCompletedPtr_ = 1;
+            }
+        }
+    }
+
+    // Transfer retired
+    const uint32_t prev = inFlightCount_.fetch_sub(1u, std::memory_order_acq_rel);
+    if (prev <= 1u) {
+        running_.store(false, std::memory_order_release);
+        if (eventCompletedPtr_) {
+            *eventCompletedPtr_ = 1;
+        }
+    }
+}
+
 void Uac2CaptureSession::stop() {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
 
     stopRequested_.store(true, std::memory_order_release);
+    playbackProducerActive_.store(false, std::memory_order_release);
     if (ctx_.get()) {
         libusb_interrupt_event_handler(ctx_.get());
     }
@@ -1074,7 +1713,8 @@ void Uac2CaptureSession::stop() {
 
 void Uac2CaptureSession::teardownUsbResourcesLocked() {
     const bool hadResources =
-        !urbs_.empty() || wrapped_.handle() != nullptr || ctx_.get() != nullptr;
+        !urbs_.empty() || !outUrbs_.empty() || !fbUrbs_.empty() ||
+        wrapped_.handle() != nullptr || ctx_.get() != nullptr;
     if (!hadResources) {
         return;
     }
@@ -1082,28 +1722,46 @@ void Uac2CaptureSession::teardownUsbResourcesLocked() {
     // Free all cleanly retired transfers before closing the handle.
     // Keep any timed-out in-flight transfers and their backing buffers alive until
     // libusb_close() removes them from ctx->flying_transfers.
-    for (auto& slot : urbs_) {
-        if (slot.transfer && !slot.inFlight) {
-            libusb_free_transfer(slot.transfer);
-            slot.transfer = nullptr;
+    auto freeRetiredPool = [](std::vector<UrbSlot>& pool) {
+        for (auto& slot : pool) {
+            if (slot.transfer && !slot.inFlight) {
+                libusb_free_transfer(slot.transfer);
+                slot.transfer = nullptr;
+            }
         }
-    }
+    };
+    freeRetiredPool(urbs_);
+    freeRetiredPool(outUrbs_);
+    freeRetiredPool(fbUrbs_);
 
     libusb_device_handle* handle = wrapped_.handle();
     const bool isDisconnected = disconnected_.load(std::memory_order_acquire);
 
     if (handle) {
-        // Best-effort return to alt 0 when still connected
+        // Best-effort return to alt 0 on both AS OUT and AS IN when still connected
+        if (!isDisconnected && asOutClaimed_) {
+            const int outAlt0Rc = libusb_set_interface_alt_setting(handle, asOutInterface_, 0);
+            if (outAlt0Rc != LIBUSB_SUCCESS && outAlt0Rc != LIBUSB_ERROR_NO_DEVICE) {
+                UAC2_LOGW("Teardown SET_INTERFACE(AS_OUT iface=%u, alt=0) returned %s",
+                          static_cast<unsigned>(asOutInterface_),
+                          libusb_error_name(outAlt0Rc));
+            }
+        }
+
         const bool asInterfaceOwned = asClaimed_ || (asInInterface_ == acInterface_ && acClaimed_);
         if (!isDisconnected && asInterfaceOwned) {
             const int alt0Rc = libusb_set_interface_alt_setting(handle, asInInterface_, 0);
             if (alt0Rc != LIBUSB_SUCCESS && alt0Rc != LIBUSB_ERROR_NO_DEVICE) {
-                UAC2_LOGW("Teardown SET_INTERFACE(iface=%u, alt=0) returned %s",
+                UAC2_LOGW("Teardown SET_INTERFACE(AS_IN iface=%u, alt=0) returned %s",
                           static_cast<unsigned>(asInInterface_),
                           libusb_error_name(alt0Rc));
             }
         }
 
+        if (asOutClaimed_) {
+            libusb_release_interface(handle, asOutInterface_);
+            asOutClaimed_ = false;
+        }
         if (asClaimed_) {
             libusb_release_interface(handle, asInInterface_);
             asClaimed_ = false;
@@ -1115,7 +1773,7 @@ void Uac2CaptureSession::teardownUsbResourcesLocked() {
 
         if (!isDisconnected) {
             // Re-attach AC interface first: Linux snd-usb-audio binds via the Audio Control
-            // interface and automatically claims its sibling Audio Streaming interfaces.
+            // interface and automatically claims its sibling Audio Streaming interfaces (3 & 4).
             if (acDetached_) {
                 const int arc = libusb_attach_kernel_driver(handle, acInterface_);
                 if (arc != LIBUSB_SUCCESS) {
@@ -1134,7 +1792,18 @@ void Uac2CaptureSession::teardownUsbResourcesLocked() {
                     }
                 }
             }
+            if (asOutDetached_ && asOutInterface_ != acInterface_ && asOutInterface_ != asInInterface_) {
+                if (libusb_kernel_driver_active(handle, asOutInterface_) == 0) {
+                    const int arc = libusb_attach_kernel_driver(handle, asOutInterface_);
+                    if (arc != LIBUSB_SUCCESS && arc != LIBUSB_ERROR_BUSY) {
+                        UAC2_LOGW("Best-effort re-attach AS OUT iface %u returned %s",
+                                  static_cast<unsigned>(asOutInterface_),
+                                  libusb_error_name(arc));
+                    }
+                }
+            }
         }
+        asOutDetached_ = false;
         asDetached_ = false;
         acDetached_ = false;
     }
@@ -1146,27 +1815,62 @@ void Uac2CaptureSession::teardownUsbResourcesLocked() {
     // Kotlin closes UsbDeviceConnection ONLY after stop() returns.
     wrapped_.close();
 
-    for (auto& slot : urbs_) {
-        if (slot.transfer) {
-            libusb_free_transfer(slot.transfer);
-            slot.transfer = nullptr;
+    auto freeAllPool = [](std::vector<UrbSlot>& pool) {
+        for (auto& slot : pool) {
+            if (slot.transfer) {
+                libusb_free_transfer(slot.transfer);
+                slot.transfer = nullptr;
+            }
         }
-    }
-    urbs_.clear();
+        pool.clear();
+    };
+    freeAllPool(urbs_);
+    freeAllPool(outUrbs_);
+    freeAllPool(fbUrbs_);
     inFlightCount_.store(0, std::memory_order_release);
 
     ctx_.reset();
 
-    UAC2_LOGI("Capture session torn down (disconnected=%d, frames=%llu, pktsOk=%llu, pktErr=%llu, xruns=%llu)",
+    UAC2_LOGI("Session torn down (disc=%d, inFrames=%llu, inErr=%llu, xruns=%llu, outFrames=%llu, outUnderruns=%llu, fbPkts=%llu)",
               isDisconnected ? 1 : 0,
               static_cast<unsigned long long>(totalFramesCaptured_.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(totalPacketsOk_.load(std::memory_order_relaxed)),
               static_cast<unsigned long long>(totalPacketErrors_.load(std::memory_order_relaxed)),
-              static_cast<unsigned long long>(ring_.overrunEvents()));
+              static_cast<unsigned long long>(ring_.overrunEvents()),
+              static_cast<unsigned long long>(playbackFramesWritten_.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(playbackUnderruns_.load(std::memory_order_relaxed)),
+              static_cast<unsigned long long>(feedbackPacketsOk_.load(std::memory_order_relaxed)));
 }
 
 size_t Uac2CaptureSession::readSamples(float* outInterleaved, size_t maxFrames) noexcept {
     return ring_.readFrames(outInterleaved, maxFrames);
+}
+
+size_t Uac2CaptureSession::writePlaybackSamples(const float* interleaved, size_t numFrames) noexcept {
+    if (!playbackEnabled_ ||
+        stopRequested_.load(std::memory_order_acquire) ||
+        disconnected_.load(std::memory_order_acquire)) {
+        return 0u;
+    }
+
+    std::lock_guard<std::mutex> lock(playbackWriteMutex_);
+    if (numFrames == 0u) {
+        playbackProducerActive_.store(false, std::memory_order_release);
+        return 0u;
+    }
+    if (!interleaved) {
+        return 0u;
+    }
+
+    const size_t free = playbackRing_.freeFrames();
+    const size_t toWrite = std::min(numFrames, free);
+    if (toWrite == 0u) {
+        return 0u;
+    }
+    const size_t written = playbackRing_.writeFrames(interleaved, toWrite);
+    if (written > 0u) {
+        playbackProducerActive_.store(true, std::memory_order_release);
+    }
+    return written;
 }
 
 Uac2CaptureStats Uac2CaptureSession::getStats() const noexcept {
@@ -1183,12 +1887,27 @@ Uac2CaptureStats Uac2CaptureSession::getStats() const noexcept {
     s.running = running_.load(std::memory_order_acquire);
     s.disconnected = disconnected_.load(std::memory_order_acquire);
     s.lastErrorCode = lastErrorCode_.load(std::memory_order_relaxed);
+
+    s.playbackEnabled = playbackEnabled_;
+    s.playbackFramesWritten = playbackFramesWritten_.load(std::memory_order_relaxed);
+    s.playbackUnderruns = playbackUnderruns_.load(std::memory_order_relaxed);
+    s.playbackRingAvailableFrames = playbackEnabled_
+        ? static_cast<uint32_t>(playbackRing_.availableFrames())
+        : 0u;
+    s.feedbackRateMilliHz = playbackEnabled_ ? feedbackPacer_.currentRateMilliHz() : 0u;
+    s.playbackPacketsOk = playbackPacketsOk_.load(std::memory_order_relaxed);
+    s.playbackPacketErrors = playbackPacketErrors_.load(std::memory_order_relaxed);
+    s.feedbackPacketsOk = feedbackPacketsOk_.load(std::memory_order_relaxed);
     return s;
 }
 
 std::string toCaptureStartJson(const Uac2CaptureStreamInfo& info, int64_t sessionHandle) {
     char epBuf[16];
     std::snprintf(epBuf, sizeof(epBuf), "0x%02x", static_cast<unsigned>(info.endpointAddress));
+    char pbEpBuf[16];
+    std::snprintf(pbEpBuf, sizeof(pbEpBuf), "0x%02x", static_cast<unsigned>(info.playbackEndpointAddress));
+    char fbEpBuf[16];
+    std::snprintf(fbEpBuf, sizeof(fbEpBuf), "0x%02x", static_cast<unsigned>(info.feedbackEndpointAddress));
 
     std::ostringstream os;
     os << "{"
@@ -1210,7 +1929,21 @@ std::string toCaptureStartJson(const Uac2CaptureStreamInfo& info, int64_t sessio
        << "\"hasClockValid\":" << (info.hasClockValid ? "true" : "false") << ","
        << "\"clockValid\":" << (info.clockValid ? "true" : "false") << ","
        << "\"pcmFormat\":\"" << escapeJson(info.pcmFormat) << "\","
-       << "\"usbSpeed\":\"" << escapeJson(info.usbSpeed) << "\""
+       << "\"usbSpeed\":\"" << escapeJson(info.usbSpeed) << "\","
+       << "\"playbackEnabled\":" << (info.playbackEnabled ? "true" : "false") << ","
+       << "\"asOutInterface\":" << static_cast<unsigned>(info.asOutInterface) << ","
+       << "\"playbackAltSetting\":" << static_cast<unsigned>(info.playbackAltSetting) << ","
+       << "\"playbackEndpointAddress\":\"" << pbEpBuf << "\","
+       << "\"playbackPacketSizeBytes\":" << info.playbackPacketSizeBytes << ","
+       << "\"playbackChannels\":" << static_cast<unsigned>(info.playbackChannels) << ","
+       << "\"playbackSubslotSize\":" << static_cast<unsigned>(info.playbackSubslotSize) << ","
+       << "\"playbackBitResolution\":" << static_cast<unsigned>(info.playbackBitResolution) << ","
+       << "\"playbackRingCapacityFrames\":" << info.playbackRingCapacityFrames << ","
+       << "\"playbackPcmFormat\":\"" << escapeJson(info.playbackPcmFormat) << "\","
+       << "\"hasFeedbackEndpoint\":" << (info.hasFeedbackEndpoint ? "true" : "false") << ","
+       << "\"feedbackEndpointAddress\":\"" << fbEpBuf << "\","
+       << "\"feedbackPacketSizeBytes\":" << info.feedbackPacketSizeBytes << ","
+       << "\"feedbackInterval\":" << static_cast<unsigned>(info.feedbackInterval)
        << "}";
     return os.str();
 }
