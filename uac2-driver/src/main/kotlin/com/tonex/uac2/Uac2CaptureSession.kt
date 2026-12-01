@@ -111,6 +111,60 @@ class Uac2CaptureSession internal constructor(
     }
 
     /**
+     * Starts or switches pure-NDK AAudio + ASRC live monitoring onto [outputDeviceId]
+     * (from [android.media.AudioDeviceInfo.getId], or `0` for AAudio default) with linear [gain].
+     */
+    fun startAudioMonitor(outputDeviceId: Int, gain: Float = 1.0f): Boolean {
+        if (stopping.get()) return false
+        return NativeUac2Bridge.startAudioMonitor(sessionHandle, outputDeviceId, gain)
+    }
+
+    /**
+     * Stops pure-NDK AAudio live monitoring without interrupting USB full-duplex streaming.
+     */
+    fun stopAudioMonitor() {
+        if (stopping.get()) return
+        NativeUac2Bridge.stopAudioMonitor(sessionHandle)
+    }
+
+    /**
+     * Smoothly adjusts live AAudio monitor linear gain (`0.0f` = mute, `1.0f` = 0 dB).
+     */
+    fun setAudioMonitorGain(gain: Float) {
+        if (stopping.get()) return
+        NativeUac2Bridge.setAudioMonitorGain(sessionHandle, gain)
+    }
+
+    /**
+     * Returns hardware Feature Unit mixer capabilities and current dB/mute state
+     * for Capture (`FU 2`) and Playback (`FU 5`).
+     */
+    fun getHardwareMixerInfo(): Uac2HardwareMixerInfo {
+        if (stopping.get()) return Uac2HardwareMixerInfo()
+        return NativeUac2Bridge.getHardwareMixerInfo(sessionHandle)
+    }
+
+    fun setCaptureMute(muted: Boolean): Boolean {
+        if (stopping.get()) return false
+        return NativeUac2Bridge.setCaptureMute(sessionHandle, muted)
+    }
+
+    fun setCaptureVolumeDb(volumeDb: Float): Boolean {
+        if (stopping.get()) return false
+        return NativeUac2Bridge.setCaptureVolumeDb(sessionHandle, volumeDb)
+    }
+
+    fun setPlaybackMute(muted: Boolean): Boolean {
+        if (stopping.get()) return false
+        return NativeUac2Bridge.setPlaybackMute(sessionHandle, muted)
+    }
+
+    fun setPlaybackVolumeDb(volumeDb: Float): Boolean {
+        if (stopping.get()) return false
+        return NativeUac2Bridge.setPlaybackVolumeDb(sessionHandle, volumeDb)
+    }
+
+    /**
      * Stops native streaming cleanly, joins the native USB event thread, tears down libusb,
      * and then closes the Android [UsbDeviceConnection]. Safe to call from any thread;
      * concurrent callers block until teardown has completed. Prefer invoking off the main

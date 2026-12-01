@@ -28,6 +28,7 @@ namespace tonex::uac2 {
 namespace {
 
 constexpr unsigned int kControlTimeoutMs = 1000;
+constexpr unsigned int kMixerControlTimeoutMs = 500;
 constexpr uint8_t kUac2ReqCur = 0x01;
 constexpr uint8_t kUac2ReqRange = 0x02;
 constexpr uint8_t kUac2FuMuteControl = 0x01;
@@ -35,6 +36,7 @@ constexpr uint8_t kUac2FuVolumeControl = 0x02;
 constexpr size_t kMaxClockRangeBufBytes = 4096;
 constexpr size_t kDecodeStackFloats = 1024;   // 4 KB stack scratch buffer in ISO IN callback
 constexpr size_t kPlaybackStackFloats = 1024; // 4 KB stack scratch buffer in ISO OUT callback
+constexpr size_t kMonitorRingCapacityFrames = 2048; // ~46 ms @ 44.1 kHz (50% target = ~23 ms)
 constexpr uint32_t kNumFeedbackUrbs = 4;
 constexpr uint32_t kPacketsPerFeedbackUrb = 4;
 constexpr int kMaxCancelDrainMs = 500;
@@ -465,6 +467,8 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
 
     // Ensure clean state if reused
+    monitorFeedEnabled_.store(false, std::memory_order_release);
+    monitor_.stop();
     if (usbThread_.joinable() || wrapped_.handle() || ctx_.get()) {
         stopRequested_.store(true, std::memory_order_release);
         if (ctx_.get()) {
@@ -867,34 +871,66 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         }
     }
 
-    // 3. Feature Units: best-effort unmute & 0 dB volume for capture (FU 2) and playback (FU 5)
+    sampleRateHz_ = actualSampleRateHz;
+
+    // 3. Feature Units: best-effort unmute & 0 dB volume for capture (FU 2) and playback (FU 5),
+    // then probe GET_RANGE / GET_CUR for hardware mixer UI/SDK controls.
+    const Uac2FeatureUnit* captureFuDesc =
+        (path->featureUnitId != 0) ? findFeatureUnit(parsedConfig, acInterface_, path->featureUnitId) : nullptr;
     if (path->featureUnitId != 0) {
-        const Uac2FeatureUnit* fuDesc = findFeatureUnit(parsedConfig, acInterface_, path->featureUnitId);
-        if (!configureFeatureUnitBestEffort(handle, acInterface_, path->featureUnitId, channels_, fuDesc)) {
+        if (!configureFeatureUnitBestEffort(handle, acInterface_, path->featureUnitId, channels_, captureFuDesc)) {
             disconnected_.store(true, std::memory_order_release);
             info.errorMessage = "Device disconnected during capture Feature Unit configuration";
             teardownUsbResourcesLocked();
             return info;
         }
     }
+    const Uac2FeatureUnit* playbackFuDesc =
+        (playbackEnabled_ && playbackPath && playbackPath->featureUnitId != 0)
+            ? findFeatureUnit(parsedConfig, acInterface_, playbackPath->featureUnitId)
+            : nullptr;
     if (playbackEnabled_ && playbackPath &&
         playbackPath->featureUnitId != 0 &&
         playbackPath->featureUnitId != path->featureUnitId) {
-        const Uac2FeatureUnit* fuOutDesc = findFeatureUnit(
-            parsedConfig,
-            acInterface_,
-            playbackPath->featureUnitId);
         if (!configureFeatureUnitBestEffort(
                 handle,
                 acInterface_,
                 playbackPath->featureUnitId,
                 playbackChannels_,
-                fuOutDesc)) {
+                playbackFuDesc)) {
             disconnected_.store(true, std::memory_order_release);
             info.errorMessage = "Device disconnected during playback Feature Unit configuration";
             teardownUsbResourcesLocked();
             return info;
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> clock(controlMutex_);
+        mixerInfo_ = {};
+        if (path->featureUnitId != 0) {
+            probeFeatureUnitMixerLocked(
+                handle,
+                path->featureUnitId,
+                channels_,
+                captureFuDesc,
+                mixerInfo_.capture);
+        }
+        if (playbackEnabled_ && playbackPath && playbackPath->featureUnitId != 0) {
+            probeFeatureUnitMixerLocked(
+                handle,
+                playbackPath->featureUnitId,
+                playbackChannels_,
+                playbackFuDesc,
+                mixerInfo_.playback);
+        }
+        controlClosed_ = false;
+    }
+
+    if (disconnected_.load(std::memory_order_acquire)) {
+        info.errorMessage = "Device disconnected while probing Feature Unit mixer controls";
+        teardownUsbResourcesLocked();
+        return info;
     }
 
     // 4. Activate ISO IN alt setting (e.g. iface 3, alt 1) and ISO OUT alt setting (e.g. iface 4, alt 1)
@@ -926,6 +962,8 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
                       libusb_error_name(outAltRc));
             playbackEnabled_ = false;
             hasFeedbackEndpoint_ = false;
+            std::lock_guard<std::mutex> clock(controlMutex_);
+            mixerInfo_.playback = {};
         }
     }
 
@@ -944,6 +982,13 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     const size_t requestedRingFrames = config.ringCapacityFrames == 0 ? 16384u : config.ringCapacityFrames;
     if (!ring_.init(requestedRingFrames, channels_)) {
         info.errorMessage = "Failed to initialize capture SPSC audio ring buffer";
+        teardownUsbResourcesLocked();
+        return info;
+    }
+
+    monitorFeedEnabled_.store(false, std::memory_order_relaxed);
+    if (!monitorRing_.init(kMonitorRingCapacityFrames, 2u)) {
+        info.errorMessage = "Failed to initialize live monitor SPSC audio ring buffer";
         teardownUsbResourcesLocked();
         return info;
     }
@@ -1140,6 +1185,9 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         info.feedbackEndpointAddress = feedbackEndpointAddress_;
         info.feedbackPacketSizeBytes = feedbackPacketSizeBytes_;
         info.feedbackInterval = feedbackInterval_;
+    } else {
+        std::lock_guard<std::mutex> clock(controlMutex_);
+        mixerInfo_.playback = {};
     }
 
     UAC2_LOGI("Stream started (%s): %u Hz %uch %s, IN=%d/%u OUT=%d/%zu FB=%d/%zu URBs x %u pkts",
@@ -1488,6 +1536,27 @@ void Uac2CaptureSession::handleIsoCompletion(UrbSlot& slot, libusb_transfer* tra
                     break;
                 }
                 ring_.writeFrames(decodeBuf, decoded);
+                if (monitorFeedEnabled_.load(std::memory_order_acquire)) {
+                    if (ch == 2u) {
+                        monitorRing_.writeFrames(decodeBuf, decoded);
+                    } else {
+                        float monStereo[kDecodeStackFloats];
+                        constexpr size_t kMonChunkFrames = kDecodeStackFloats / 2u;
+                        size_t offset = 0;
+                        while (offset < decoded) {
+                            const size_t n = std::min(decoded - offset, kMonChunkFrames);
+                            for (size_t f = 0; f < n; ++f) {
+                                const size_t srcBase = (offset + f) * ch;
+                                const float l = decodeBuf[srcBase];
+                                const float r = (ch >= 2u) ? decodeBuf[srcBase + 1u] : l;
+                                monStereo[f * 2u + 0u] = l;
+                                monStereo[f * 2u + 1u] = r;
+                            }
+                            monitorRing_.writeFrames(monStereo, n);
+                            offset += n;
+                        }
+                    }
+                }
                 framesBatch += decoded;
                 const size_t consumedBytes = decoded * frameBytes;
                 cursor += consumedBytes;
@@ -1698,6 +1767,10 @@ void Uac2CaptureSession::handleIsoFeedbackCompletion(UrbSlot& slot, libusb_trans
 void Uac2CaptureSession::stop() {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
 
+    // 1. Stop live AAudio monitor before draining USB so AAudio callback exits cleanly
+    monitorFeedEnabled_.store(false, std::memory_order_release);
+    monitor_.stop();
+
     stopRequested_.store(true, std::memory_order_release);
     playbackProducerActive_.store(false, std::memory_order_release);
     if (ctx_.get()) {
@@ -1712,6 +1785,13 @@ void Uac2CaptureSession::stop() {
 }
 
 void Uac2CaptureSession::teardownUsbResourcesLocked() {
+    // Synchronize with any concurrent hardware mixer control transfers before touching wrapped_.handle()
+    {
+        std::lock_guard<std::mutex> clock(controlMutex_);
+        controlClosed_ = true;
+        mixerInfo_ = {};
+    }
+
     const bool hadResources =
         !urbs_.empty() || !outUrbs_.empty() || !fbUrbs_.empty() ||
         wrapped_.handle() != nullptr || ctx_.get() != nullptr;
@@ -1873,6 +1953,350 @@ size_t Uac2CaptureSession::writePlaybackSamples(const float* interleaved, size_t
     return written;
 }
 
+bool Uac2CaptureSession::startAudioMonitor(int32_t outputDeviceId, float gain) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (isStoppedOrDisconnected() || sampleRateHz_ == 0) {
+        return false;
+    }
+    return monitor_.start(
+        &monitorRing_,
+        &monitorFeedEnabled_,
+        sampleRateHz_,
+        outputDeviceId,
+        gain);
+}
+
+void Uac2CaptureSession::stopAudioMonitor() {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    monitor_.stop();
+}
+
+void Uac2CaptureSession::setAudioMonitorGain(float gain) noexcept {
+    monitor_.setGain(gain);
+}
+
+void Uac2CaptureSession::probeFeatureUnitMixerLocked(
+    libusb_device_handle* handle,
+    uint8_t featureUnitId,
+    uint8_t channels,
+    const Uac2FeatureUnit* fuDesc,
+    Uac2FeatureUnitMixerState& outState) {
+    outState = {};
+    if (!handle || featureUnitId == 0) {
+        return;
+    }
+
+    outState.available = true;
+    outState.featureUnitId = featureUnitId;
+    outState.channels = channels;
+
+    auto muteBits = [&](uint8_t ch) -> uint8_t {
+        if (!fuDesc || fuDesc->channelControls.empty()) return 0x03u;
+        if (ch >= fuDesc->channelControls.size()) return 0x00u;
+        return static_cast<uint8_t>(fuDesc->channelControls[ch] & 0x03u);
+    };
+    auto volBits = [&](uint8_t ch) -> uint8_t {
+        if (!fuDesc || fuDesc->channelControls.empty()) return (ch > 0) ? 0x03u : 0x00u;
+        if (ch >= fuDesc->channelControls.size()) return 0x00u;
+        return static_cast<uint8_t>((fuDesc->channelControls[ch] >> 2) & 0x03u);
+    };
+
+    const bool masterVolCapable = (volBits(0) == 0x01u || volBits(0) == 0x03u);
+    const bool ch1VolCapable = (channels >= 1 && (volBits(1) == 0x01u || volBits(1) == 0x03u));
+    const bool masterMuteCapable = (muteBits(0) == 0x01u || muteBits(0) == 0x03u);
+    const bool ch1MuteCapable = (channels >= 1 && (muteBits(1) == 0x01u || muteBits(1) == 0x03u));
+
+    const uint16_t wIndex = static_cast<uint16_t>((static_cast<uint16_t>(featureUnitId) << 8) | acInterface_);
+
+    auto queryRangeOnChannel = [&](uint8_t ch, std::vector<Uac2VolumeSubRange>& ranges) -> bool {
+        uint8_t buf[256] = {};
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqRange,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | ch),
+            wIndex,
+            buf,
+            sizeof(buf),
+            kMixerControlTimeoutMs);
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            return false;
+        }
+        if (rc < 8) {
+            return false;
+        }
+        return parseUac2VolumeRangeResponse(buf, static_cast<size_t>(rc), ranges);
+    };
+
+    // Probe Volume: master channel 0 first; fall back to channel 1 if master stalls or is unsupported.
+    uint8_t targetVolCh = masterVolCapable ? 0u : (ch1VolCapable ? 1u : 0u);
+    bool gotRange = false;
+    if (masterVolCapable) {
+        gotRange = queryRangeOnChannel(0, outState.ranges);
+        if (gotRange) {
+            targetVolCh = 0u;
+        }
+    }
+    if (!gotRange && ch1VolCapable && !disconnected_.load(std::memory_order_acquire)) {
+        gotRange = queryRangeOnChannel(1, outState.ranges);
+        if (gotRange) {
+            targetVolCh = 1u;
+        }
+    }
+
+    outState.useMasterVolume = (targetVolCh == 0u);
+    const uint8_t activeVolBits = volBits(targetVolCh);
+    outState.volumeReadable = gotRange || (activeVolBits == 0x01u || activeVolBits == 0x03u);
+    // Require a valid GET_RANGE response before permitting SET_CUR Volume so writes always clamp safely.
+    outState.volumeWritable = gotRange && (activeVolBits == 0x03u);
+
+    if (gotRange) {
+        summarizeUac2VolumeRanges(outState.ranges, outState.minDb, outState.maxDb, outState.resDb);
+    }
+
+    // Query GET_CUR Volume
+    if (outState.volumeReadable && !disconnected_.load(std::memory_order_acquire)) {
+        uint8_t curVol[2] = {};
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | targetVolCh),
+            wIndex,
+            curVol,
+            sizeof(curVol),
+            kMixerControlTimeoutMs);
+        if (rc == 2) {
+            const int16_t raw = static_cast<int16_t>(
+                static_cast<uint16_t>(curVol[0]) | (static_cast<uint16_t>(curVol[1]) << 8));
+            outState.currentDb = uac2VolumeRawToDb(raw);
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+        }
+    }
+
+    // Probe Mute independently from Volume (many UAC2 devices expose Master Mute + Per-Channel Volume).
+    outState.muteReadable = masterMuteCapable || ch1MuteCapable;
+    outState.useMasterMute = masterMuteCapable;
+    uint8_t targetMuteCh = masterMuteCapable ? 0u : 1u;
+    if (outState.muteReadable && !disconnected_.load(std::memory_order_acquire)) {
+        auto queryMute = [&](uint8_t ch, bool& outMuted) -> int {
+            uint8_t curMute[1] = {};
+            const int rc = libusb_control_transfer(
+                handle,
+                LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+                kUac2ReqCur,
+                static_cast<uint16_t>((kUac2FuMuteControl << 8) | ch),
+                wIndex,
+                curMute,
+                sizeof(curMute),
+                kMixerControlTimeoutMs);
+            if (rc == 1) {
+                outMuted = (curMute[0] != 0);
+            } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                disconnected_.store(true, std::memory_order_release);
+            }
+            return rc;
+        };
+
+        bool muteVal = false;
+        int rc = queryMute(targetMuteCh, muteVal);
+        if (rc == 1) {
+            outState.muted = muteVal;
+        } else if (targetMuteCh == 0u && ch1MuteCapable && rc != LIBUSB_ERROR_NO_DEVICE) {
+            rc = queryMute(1u, muteVal);
+            if (rc == 1) {
+                outState.muted = muteVal;
+                outState.useMasterMute = false;
+            }
+        }
+    }
+
+    outState.muteWritable = outState.useMasterMute
+        ? (muteBits(0) == 0x03u || (channels >= 1 && muteBits(1) == 0x03u))
+        : (channels >= 1 && muteBits(1) == 0x03u);
+
+    UAC2_LOGI("Probed FU %u mixer (ch=%u, masterVol=%d, masterMute=%d): volRW=%d [%.2f..%.2f dB step %.2f, cur=%.2f] muteRW=%d muted=%d",
+              static_cast<unsigned>(featureUnitId),
+              static_cast<unsigned>(channels),
+              outState.useMasterVolume ? 1 : 0,
+              outState.useMasterMute ? 1 : 0,
+              outState.volumeWritable ? 1 : 0,
+              static_cast<double>(outState.minDb),
+              static_cast<double>(outState.maxDb),
+              static_cast<double>(outState.resDb),
+              static_cast<double>(outState.currentDb),
+              outState.muteWritable ? 1 : 0,
+              outState.muted ? 1 : 0);
+}
+
+bool Uac2CaptureSession::setFeatureUnitMuteLocked(Uac2FeatureUnitMixerState& state, bool muted) {
+    if (controlClosed_ || !state.available || !state.muteWritable ||
+        stopRequested_.load(std::memory_order_acquire) ||
+        disconnected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    libusb_device_handle* handle = wrapped_.handle();
+    if (!handle) {
+        return false;
+    }
+
+    const uint16_t wIndex = static_cast<uint16_t>(
+        (static_cast<uint16_t>(state.featureUnitId) << 8) | acInterface_);
+    uint8_t val[1] = { static_cast<uint8_t>(muted ? 0x01 : 0x00) };
+
+    auto sendMute = [&](uint8_t ch) -> int {
+        return libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuMuteControl << 8) | ch),
+            wIndex,
+            val,
+            sizeof(val),
+            kMixerControlTimeoutMs);
+    };
+
+    bool anyOk = false;
+    bool masterFailed = false;
+    if (state.useMasterMute) {
+        const int rc = sendMute(0);
+        if (rc == 1) {
+            anyOk = true;
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            return false;
+        } else {
+            masterFailed = true;
+            UAC2_LOGW("FU %u ch=0 SET_CUR MUTE(%d) failed: %d (%s); falling back to per-channel",
+                      static_cast<unsigned>(state.featureUnitId),
+                      muted ? 1 : 0,
+                      rc,
+                      rc < 0 ? libusb_error_name(rc) : "short");
+        }
+    }
+
+    if (!anyOk) {
+        for (uint8_t ch = 1; ch <= state.channels; ++ch) {
+            const int rc = sendMute(ch);
+            if (rc == 1) {
+                anyOk = true;
+            } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                disconnected_.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        if (anyOk && masterFailed) {
+            state.useMasterMute = false;
+        }
+    }
+
+    if (anyOk) {
+        state.muted = muted;
+    }
+    return anyOk;
+}
+
+bool Uac2CaptureSession::setFeatureUnitVolumeLocked(Uac2FeatureUnitMixerState& state, float volumeDb) {
+    if (controlClosed_ || !state.available || !state.volumeWritable ||
+        stopRequested_.load(std::memory_order_acquire) ||
+        disconnected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    libusb_device_handle* handle = wrapped_.handle();
+    if (!handle) {
+        return false;
+    }
+
+    const int16_t rawRequested = uac2VolumeDbToRaw(volumeDb);
+    const int16_t quantizedRaw = clampAndQuantizeUac2Volume(rawRequested, state.ranges);
+    const uint16_t u16 = static_cast<uint16_t>(quantizedRaw);
+    uint8_t payload[2] = {
+        static_cast<uint8_t>(u16 & 0xFFu),
+        static_cast<uint8_t>((u16 >> 8) & 0xFFu),
+    };
+
+    const uint16_t wIndex = static_cast<uint16_t>(
+        (static_cast<uint16_t>(state.featureUnitId) << 8) | acInterface_);
+
+    auto sendVol = [&](uint8_t ch) -> int {
+        return libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | ch),
+            wIndex,
+            payload,
+            sizeof(payload),
+            kMixerControlTimeoutMs);
+    };
+
+    bool anyOk = false;
+    bool masterFailed = false;
+    if (state.useMasterVolume) {
+        const int rc = sendVol(0);
+        if (rc == 2) {
+            anyOk = true;
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            return false;
+        } else {
+            masterFailed = true;
+            UAC2_LOGW("FU %u ch=0 SET_CUR VOLUME(%.2f dB) failed: %d (%s); falling back to per-channel",
+                      static_cast<unsigned>(state.featureUnitId),
+                      static_cast<double>(uac2VolumeRawToDb(quantizedRaw)),
+                      rc,
+                      rc < 0 ? libusb_error_name(rc) : "short");
+        }
+    }
+
+    if (!anyOk) {
+        for (uint8_t ch = 1; ch <= state.channels; ++ch) {
+            const int rc = sendVol(ch);
+            if (rc == 2) {
+                anyOk = true;
+            } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                disconnected_.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        if (anyOk && masterFailed) {
+            state.useMasterVolume = false;
+        }
+    }
+
+    if (anyOk) {
+        state.currentDb = uac2VolumeRawToDb(quantizedRaw);
+    }
+    return anyOk;
+}
+
+Uac2HardwareMixerInfo Uac2CaptureSession::getHardwareMixerInfo() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return mixerInfo_;
+}
+
+bool Uac2CaptureSession::setCaptureMute(bool muted) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitMuteLocked(mixerInfo_.capture, muted);
+}
+
+bool Uac2CaptureSession::setCaptureVolumeDb(float volumeDb) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitVolumeLocked(mixerInfo_.capture, volumeDb);
+}
+
+bool Uac2CaptureSession::setPlaybackMute(bool muted) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitMuteLocked(mixerInfo_.playback, muted);
+}
+
+bool Uac2CaptureSession::setPlaybackVolumeDb(float volumeDb) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitVolumeLocked(mixerInfo_.playback, volumeDb);
+}
+
 Uac2CaptureStats Uac2CaptureSession::getStats() const noexcept {
     Uac2CaptureStats s;
     s.totalFramesCaptured = totalFramesCaptured_.load(std::memory_order_relaxed);
@@ -1898,6 +2322,12 @@ Uac2CaptureStats Uac2CaptureSession::getStats() const noexcept {
     s.playbackPacketsOk = playbackPacketsOk_.load(std::memory_order_relaxed);
     s.playbackPacketErrors = playbackPacketErrors_.load(std::memory_order_relaxed);
     s.feedbackPacketsOk = feedbackPacketsOk_.load(std::memory_order_relaxed);
+
+    const AaudioMonitorStats ms = monitor_.getStats();
+    s.monitorActive = ms.active;
+    s.monitorSampleRateHz = ms.sampleRateHz;
+    s.monitorUnderruns = ms.underruns;
+    s.monitorLatencyMicros = ms.latencyMicros;
     return s;
 }
 

@@ -16,7 +16,7 @@
 namespace {
 
 constexpr jsize kLegacyCaptureStatsFieldCount = 12;
-constexpr jsize kCaptureStatsFieldCount = 20;
+constexpr jsize kCaptureStatsFieldCount = 24;
 constexpr size_t kJniReadChunkFloats = 2048; // 8 KB stack buffer (zero heap alloc per read/write)
 
 std::mutex gSessionsMutex;
@@ -393,6 +393,10 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeGetCaptureStats(
             static_cast<jlong>(s.playbackPacketsOk),
             static_cast<jlong>(s.playbackPacketErrors),
             static_cast<jlong>(s.feedbackPacketsOk),
+            static_cast<jlong>(s.monitorActive ? 1 : 0),
+            static_cast<jlong>(s.monitorSampleRateHz),
+            static_cast<jlong>(s.monitorUnderruns),
+            static_cast<jlong>(s.monitorLatencyMicros),
         };
 
         const jsize copyCount = std::min(arrayLen, kCaptureStatsFieldCount);
@@ -402,6 +406,147 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeGetCaptureStats(
             return JNI_FALSE;
         }
         return JNI_TRUE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeStartAudioMonitor(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jint outputDeviceId,
+    jfloat gain) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            return JNI_FALSE;
+        }
+        return session->startAudioMonitor(static_cast<int32_t>(outputDeviceId), static_cast<float>(gain))
+            ? JNI_TRUE
+            : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeStopAudioMonitor(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (session) {
+            session->stopAudioMonitor();
+        }
+    } catch (...) {
+        // Never allow C++ exceptions to unwind across JNI boundary.
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeSetAudioMonitorGain(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jfloat gain) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (session) {
+            session->setAudioMonitorGain(static_cast<float>(gain));
+        }
+    } catch (...) {
+        // Never allow C++ exceptions to unwind across JNI boundary.
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeGetHardwareMixerInfo(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong sessionHandle) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            const tonex::uac2::Uac2HardwareMixerInfo empty;
+            const std::string json = tonex::uac2::toHardwareMixerJson(empty);
+            return env->NewStringUTF(json.c_str());
+        }
+        const tonex::uac2::Uac2HardwareMixerInfo info = session->getHardwareMixerInfo();
+        const std::string json = tonex::uac2::toHardwareMixerJson(info);
+        return env->NewStringUTF(json.c_str());
+    } catch (...) {
+        const tonex::uac2::Uac2HardwareMixerInfo empty;
+        const std::string json = tonex::uac2::toHardwareMixerJson(empty);
+        return env->NewStringUTF(json.c_str());
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeSetCaptureMute(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jboolean muted) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            return JNI_FALSE;
+        }
+        return session->setCaptureMute(muted == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeSetCaptureVolumeDb(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jfloat volumeDb) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            return JNI_FALSE;
+        }
+        return session->setCaptureVolumeDb(static_cast<float>(volumeDb)) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeSetPlaybackMute(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jboolean muted) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            return JNI_FALSE;
+        }
+        return session->setPlaybackMute(muted == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_tonex_uac2_NativeUac2Bridge_nativeSetPlaybackVolumeDb(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong sessionHandle,
+    jfloat volumeDb) {
+    try {
+        auto session = findSession(sessionHandle);
+        if (!session) {
+            return JNI_FALSE;
+        }
+        return session->setPlaybackVolumeDb(static_cast<float>(volumeDb)) ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         return JNI_FALSE;
     }
