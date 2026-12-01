@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,7 @@ namespace tonex::uac2 {
 namespace {
 
 constexpr unsigned int kControlTimeoutMs = 1000;
+constexpr unsigned int kMixerControlTimeoutMs = 500;
 constexpr uint8_t kUac2ReqCur = 0x01;
 constexpr uint8_t kUac2ReqRange = 0x02;
 constexpr uint8_t kUac2FuMuteControl = 0x01;
@@ -35,9 +37,45 @@ constexpr uint8_t kUac2FuVolumeControl = 0x02;
 constexpr size_t kMaxClockRangeBufBytes = 4096;
 constexpr size_t kDecodeStackFloats = 1024;   // 4 KB stack scratch buffer in ISO IN callback
 constexpr size_t kPlaybackStackFloats = 1024; // 4 KB stack scratch buffer in ISO OUT callback
+constexpr size_t kMonitorRingCapacityFrames = 4096; // ~92.9 ms max capacity @ 44.1 kHz (actual latency set dynamically by ASRC targetFillFrames)
 constexpr uint32_t kNumFeedbackUrbs = 4;
 constexpr uint32_t kPacketsPerFeedbackUrb = 4;
 constexpr int kMaxCancelDrainMs = 500;
+constexpr float kSwGainSmoothAlpha = 0.01f;
+
+inline void applySmoothedGain(
+    float* interleaved,
+    size_t frames,
+    size_t channels,
+    float& currentGain,
+    float targetGain) noexcept {
+    if (!interleaved || frames == 0 || channels == 0) {
+        return;
+    }
+    const float safeTarget = std::isfinite(targetGain) ? std::clamp(targetGain, 0.0f, 4.0f) : 0.0f;
+    if (!std::isfinite(currentGain)) {
+        currentGain = safeTarget;
+    }
+    if (currentGain == 1.0f && safeTarget == 1.0f) {
+        return;
+    }
+    if (currentGain == 0.0f && safeTarget == 0.0f) {
+        std::memset(interleaved, 0, frames * channels * sizeof(float));
+        return;
+    }
+    for (size_t f = 0; f < frames; ++f) {
+        currentGain += kSwGainSmoothAlpha * (safeTarget - currentGain);
+        if (std::fabs(safeTarget - currentGain) < 1e-5f) {
+            currentGain = safeTarget;
+        }
+        const size_t base = f * channels;
+        for (size_t c = 0; c < channels; ++c) {
+            const float s = interleaved[base + c];
+            const float scaled = std::isfinite(s) ? (s * currentGain) : 0.0f;
+            interleaved[base + c] = std::clamp(scaled, -1.0f, 1.0f);
+        }
+    }
+}
 
 uint16_t readU16Le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -465,6 +503,8 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
 
     // Ensure clean state if reused
+    monitorFeedEnabled_.store(false, std::memory_order_release);
+    monitor_.stop();
     if (usbThread_.joinable() || wrapped_.handle() || ctx_.get()) {
         stopRequested_.store(true, std::memory_order_release);
         if (ctx_.get()) {
@@ -867,34 +907,71 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         }
     }
 
-    // 3. Feature Units: best-effort unmute & 0 dB volume for capture (FU 2) and playback (FU 5)
+    sampleRateHz_ = actualSampleRateHz;
+
+    // 3. Feature Units: best-effort unmute & 0 dB volume for capture (FU 2) and playback (FU 5),
+    // then probe GET_RANGE / GET_CUR for hardware mixer UI/SDK controls.
+    const Uac2FeatureUnit* captureFuDesc =
+        (path->featureUnitId != 0) ? findFeatureUnit(parsedConfig, acInterface_, path->featureUnitId) : nullptr;
     if (path->featureUnitId != 0) {
-        const Uac2FeatureUnit* fuDesc = findFeatureUnit(parsedConfig, acInterface_, path->featureUnitId);
-        if (!configureFeatureUnitBestEffort(handle, acInterface_, path->featureUnitId, channels_, fuDesc)) {
+        if (!configureFeatureUnitBestEffort(handle, acInterface_, path->featureUnitId, channels_, captureFuDesc)) {
             disconnected_.store(true, std::memory_order_release);
             info.errorMessage = "Device disconnected during capture Feature Unit configuration";
             teardownUsbResourcesLocked();
             return info;
         }
     }
+    const Uac2FeatureUnit* playbackFuDesc =
+        (playbackEnabled_ && playbackPath && playbackPath->featureUnitId != 0)
+            ? findFeatureUnit(parsedConfig, acInterface_, playbackPath->featureUnitId)
+            : nullptr;
     if (playbackEnabled_ && playbackPath &&
         playbackPath->featureUnitId != 0 &&
         playbackPath->featureUnitId != path->featureUnitId) {
-        const Uac2FeatureUnit* fuOutDesc = findFeatureUnit(
-            parsedConfig,
-            acInterface_,
-            playbackPath->featureUnitId);
         if (!configureFeatureUnitBestEffort(
                 handle,
                 acInterface_,
                 playbackPath->featureUnitId,
                 playbackChannels_,
-                fuOutDesc)) {
+                playbackFuDesc)) {
             disconnected_.store(true, std::memory_order_release);
             info.errorMessage = "Device disconnected during playback Feature Unit configuration";
             teardownUsbResourcesLocked();
             return info;
         }
+    }
+
+    captureSwGainTarget_.store(1.0f, std::memory_order_relaxed);
+    playbackSwGainTarget_.store(1.0f, std::memory_order_relaxed);
+    captureSwGainCurrent_ = 1.0f;
+    playbackSwGainCurrent_ = 1.0f;
+
+    {
+        std::lock_guard<std::mutex> clock(controlMutex_);
+        mixerInfo_ = {};
+        probeFeatureUnitMixerLocked(
+            handle,
+            path->featureUnitId,
+            channels_,
+            captureFuDesc,
+            /*isCapturePath=*/true,
+            mixerInfo_.capture);
+        if (playbackEnabled_ && playbackPath) {
+            probeFeatureUnitMixerLocked(
+                handle,
+                playbackPath->featureUnitId,
+                playbackChannels_,
+                playbackFuDesc,
+                /*isCapturePath=*/false,
+                mixerInfo_.playback);
+        }
+        controlClosed_ = false;
+    }
+
+    if (disconnected_.load(std::memory_order_acquire)) {
+        info.errorMessage = "Device disconnected while probing Feature Unit mixer controls";
+        teardownUsbResourcesLocked();
+        return info;
     }
 
     // 4. Activate ISO IN alt setting (e.g. iface 3, alt 1) and ISO OUT alt setting (e.g. iface 4, alt 1)
@@ -926,6 +1003,8 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
                       libusb_error_name(outAltRc));
             playbackEnabled_ = false;
             hasFeedbackEndpoint_ = false;
+            std::lock_guard<std::mutex> clock(controlMutex_);
+            mixerInfo_.playback = {};
         }
     }
 
@@ -944,6 +1023,13 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
     const size_t requestedRingFrames = config.ringCapacityFrames == 0 ? 16384u : config.ringCapacityFrames;
     if (!ring_.init(requestedRingFrames, channels_)) {
         info.errorMessage = "Failed to initialize capture SPSC audio ring buffer";
+        teardownUsbResourcesLocked();
+        return info;
+    }
+
+    monitorFeedEnabled_.store(false, std::memory_order_relaxed);
+    if (!monitorRing_.init(kMonitorRingCapacityFrames, 2u)) {
+        info.errorMessage = "Failed to initialize live monitor SPSC audio ring buffer";
         teardownUsbResourcesLocked();
         return info;
     }
@@ -1140,6 +1226,9 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         info.feedbackEndpointAddress = feedbackEndpointAddress_;
         info.feedbackPacketSizeBytes = feedbackPacketSizeBytes_;
         info.feedbackInterval = feedbackInterval_;
+    } else {
+        std::lock_guard<std::mutex> clock(controlMutex_);
+        mixerInfo_.playback = {};
     }
 
     UAC2_LOGI("Stream started (%s): %u Hz %uch %s, IN=%d/%u OUT=%d/%zu FB=%d/%zu URBs x %u pkts",
@@ -1197,6 +1286,12 @@ void Uac2CaptureSession::fillPlaybackTransfer(UrbSlot& slot, libusb_transfer* tr
         const size_t want = std::min(framesLeft, maxChunkFrames);
         const size_t got = playbackRing_.readFrames(scratch, want);
         if (got > 0) {
+            applySmoothedGain(
+                scratch,
+                got,
+                ch,
+                playbackSwGainCurrent_,
+                playbackSwGainTarget_.load(std::memory_order_relaxed));
             const size_t dstBytes = got * frameBytes;
             encodeFloatToPcm(
                 scratch,
@@ -1487,7 +1582,34 @@ void Uac2CaptureSession::handleIsoCompletion(UrbSlot& slot, libusb_transfer* tra
                 if (decoded == 0) {
                     break;
                 }
+                applySmoothedGain(
+                    decodeBuf,
+                    decoded,
+                    ch,
+                    captureSwGainCurrent_,
+                    captureSwGainTarget_.load(std::memory_order_relaxed));
                 ring_.writeFrames(decodeBuf, decoded);
+                if (monitorFeedEnabled_.load(std::memory_order_acquire)) {
+                    if (ch == 2u) {
+                        monitorRing_.writeFrames(decodeBuf, decoded);
+                    } else {
+                        float monStereo[kDecodeStackFloats];
+                        constexpr size_t kMonChunkFrames = kDecodeStackFloats / 2u;
+                        size_t offset = 0;
+                        while (offset < decoded) {
+                            const size_t n = std::min(decoded - offset, kMonChunkFrames);
+                            for (size_t f = 0; f < n; ++f) {
+                                const size_t srcBase = (offset + f) * ch;
+                                const float l = decodeBuf[srcBase];
+                                const float r = (ch >= 2u) ? decodeBuf[srcBase + 1u] : l;
+                                monStereo[f * 2u + 0u] = l;
+                                monStereo[f * 2u + 1u] = r;
+                            }
+                            monitorRing_.writeFrames(monStereo, n);
+                            offset += n;
+                        }
+                    }
+                }
                 framesBatch += decoded;
                 const size_t consumedBytes = decoded * frameBytes;
                 cursor += consumedBytes;
@@ -1698,6 +1820,10 @@ void Uac2CaptureSession::handleIsoFeedbackCompletion(UrbSlot& slot, libusb_trans
 void Uac2CaptureSession::stop() {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
 
+    // 1. Stop live AAudio monitor before draining USB so AAudio callback exits cleanly
+    monitorFeedEnabled_.store(false, std::memory_order_release);
+    monitor_.stop();
+
     stopRequested_.store(true, std::memory_order_release);
     playbackProducerActive_.store(false, std::memory_order_release);
     if (ctx_.get()) {
@@ -1712,6 +1838,13 @@ void Uac2CaptureSession::stop() {
 }
 
 void Uac2CaptureSession::teardownUsbResourcesLocked() {
+    // Synchronize with any concurrent hardware mixer control transfers before touching wrapped_.handle()
+    {
+        std::lock_guard<std::mutex> clock(controlMutex_);
+        controlClosed_ = true;
+        mixerInfo_ = {};
+    }
+
     const bool hadResources =
         !urbs_.empty() || !outUrbs_.empty() || !fbUrbs_.empty() ||
         wrapped_.handle() != nullptr || ctx_.get() != nullptr;
@@ -1873,6 +2006,578 @@ size_t Uac2CaptureSession::writePlaybackSamples(const float* interleaved, size_t
     return written;
 }
 
+bool Uac2CaptureSession::startAudioMonitor(int32_t outputDeviceId, float gain) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (isStoppedOrDisconnected() || sampleRateHz_ == 0) {
+        return false;
+    }
+    return monitor_.start(
+        &monitorRing_,
+        &monitorFeedEnabled_,
+        sampleRateHz_,
+        outputDeviceId,
+        gain);
+}
+
+void Uac2CaptureSession::stopAudioMonitor() {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    monitor_.stop();
+}
+
+void Uac2CaptureSession::setAudioMonitorGain(float gain) noexcept {
+    monitor_.setGain(gain);
+}
+
+void Uac2CaptureSession::probeFeatureUnitMixerLocked(
+    libusb_device_handle* handle,
+    uint8_t featureUnitId,
+    uint8_t channels,
+    const Uac2FeatureUnit* fuDesc,
+    bool isCapturePath,
+    Uac2FeatureUnitMixerState& outState) {
+    outState = {};
+    if (!handle || channels == 0) {
+        return;
+    }
+
+    auto engageSoftwareFallback = [&](const char* reason, bool volOk, bool muteOk) {
+        outState.softwareFallback = true;
+        outState.available = true;
+        outState.featureUnitId = featureUnitId;
+        outState.channels = channels;
+        outState.volumeReadable = true;
+        outState.volumeWritable = true;
+        outState.muteReadable = true;
+        outState.muteWritable = true;
+        outState.muted = false;
+        outState.currentDb = 0.0f;
+        const float maxSwDb = isCapturePath ? 6.0f : 0.0f;
+        outState.ranges = {
+            Uac2VolumeSubRange{
+                uac2VolumeDbToRaw(-60.0f),
+                uac2VolumeDbToRaw(maxSwDb),
+                uac2VolumeDbToRaw(0.5f),
+            }
+        };
+        summarizeUac2VolumeRanges(outState.ranges, outState.minDb, outState.maxDb, outState.resDb);
+        UAC2_LOGI("FU %u %s (volOk=%d muteOk=%d) — engaging native lock-free SW DSP mixer [%.1f..%.1f dB step %.1f]",
+                  static_cast<unsigned>(featureUnitId),
+                  reason,
+                  volOk ? 1 : 0,
+                  muteOk ? 1 : 0,
+                  static_cast<double>(outState.minDb),
+                  static_cast<double>(outState.maxDb),
+                  static_cast<double>(outState.resDb));
+    };
+
+    if (featureUnitId == 0) {
+        engageSoftwareFallback("absent in descriptors", false, false);
+        return;
+    }
+
+    outState.available = true;
+    outState.featureUnitId = featureUnitId;
+    outState.channels = channels;
+
+    auto muteBits = [&](uint8_t ch) -> uint8_t {
+        if (!fuDesc || fuDesc->channelControls.empty()) return 0x03u;
+        if (ch >= fuDesc->channelControls.size()) return 0x00u;
+        return static_cast<uint8_t>(fuDesc->channelControls[ch] & 0x03u);
+    };
+    auto volBits = [&](uint8_t ch) -> uint8_t {
+        if (!fuDesc || fuDesc->channelControls.empty()) return (ch > 0) ? 0x03u : 0x00u;
+        if (ch >= fuDesc->channelControls.size()) return 0x00u;
+        return static_cast<uint8_t>((fuDesc->channelControls[ch] >> 2) & 0x03u);
+    };
+
+    const bool masterVolCapable = (volBits(0) == 0x01u || volBits(0) == 0x03u);
+    const bool ch1VolCapable = (channels >= 1 && (volBits(1) == 0x01u || volBits(1) == 0x03u));
+    const bool masterMuteCapable = (muteBits(0) == 0x01u || muteBits(0) == 0x03u);
+    const bool ch1MuteCapable = (channels >= 1 && (muteBits(1) == 0x01u || muteBits(1) == 0x03u));
+
+    const uint16_t wIndex = static_cast<uint16_t>((static_cast<uint16_t>(featureUnitId) << 8) | acInterface_);
+
+    auto queryRangeOnChannel = [&](uint8_t ch, std::vector<Uac2VolumeSubRange>& ranges) -> bool {
+        uint8_t buf[256] = {};
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqRange,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | ch),
+            wIndex,
+            buf,
+            sizeof(buf),
+            kMixerControlTimeoutMs);
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            return false;
+        }
+        if (rc < 8) {
+            return false;
+        }
+        return parseUac2VolumeRangeResponse(buf, static_cast<size_t>(rc), ranges);
+    };
+
+    auto getVolRaw = [&](uint8_t ch, int16_t& outRaw) -> int {
+        uint8_t curVol[2] = {};
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | ch),
+            wIndex,
+            curVol,
+            sizeof(curVol),
+            kMixerControlTimeoutMs);
+        if (rc == 2) {
+            outRaw = static_cast<int16_t>(
+                static_cast<uint16_t>(curVol[0]) | (static_cast<uint16_t>(curVol[1]) << 8));
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+        }
+        return rc;
+    };
+
+    auto setVolRaw = [&](uint8_t ch, int16_t raw) -> int {
+        const uint16_t u16 = static_cast<uint16_t>(raw);
+        uint8_t payload[2] = {
+            static_cast<uint8_t>(u16 & 0xFFu),
+            static_cast<uint8_t>((u16 >> 8) & 0xFFu),
+        };
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | ch),
+            wIndex,
+            payload,
+            sizeof(payload),
+            kMixerControlTimeoutMs);
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+        }
+        return rc;
+    };
+
+    auto queryMute = [&](uint8_t ch, bool& outMuted) -> int {
+        uint8_t curMute[1] = {};
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuMuteControl << 8) | ch),
+            wIndex,
+            curMute,
+            sizeof(curMute),
+            kMixerControlTimeoutMs);
+        if (rc == 1) {
+            outMuted = (curMute[0] != 0);
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+        }
+        return rc;
+    };
+
+    auto setMuteVal = [&](uint8_t ch, bool muted) -> int {
+        uint8_t val[1] = { static_cast<uint8_t>(muted ? 0x01 : 0x00) };
+        const int rc = libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuMuteControl << 8) | ch),
+            wIndex,
+            val,
+            sizeof(val),
+            kMixerControlTimeoutMs);
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+        }
+        return rc;
+    };
+
+    // Probe Volume: master channel 0 first; fall back to channel 1 if master stalls or is unsupported.
+    uint8_t targetVolCh = masterVolCapable ? 0u : (ch1VolCapable ? 1u : 0u);
+    bool gotRange = false;
+    if (masterVolCapable) {
+        gotRange = queryRangeOnChannel(0, outState.ranges);
+        if (gotRange) {
+            targetVolCh = 0u;
+        }
+    }
+    if (!gotRange && ch1VolCapable && !disconnected_.load(std::memory_order_acquire)) {
+        gotRange = queryRangeOnChannel(1, outState.ranges);
+        if (gotRange) {
+            targetVolCh = 1u;
+        }
+    }
+
+    outState.useMasterVolume = (targetVolCh == 0u);
+    const uint8_t activeVolBits = volBits(targetVolCh);
+    outState.volumeReadable = gotRange || (activeVolBits == 0x01u || activeVolBits == 0x03u);
+    outState.volumeWritable = gotRange && (activeVolBits == 0x03u);
+
+    if (gotRange) {
+        summarizeUac2VolumeRanges(outState.ranges, outState.minDb, outState.maxDb, outState.resDb);
+    }
+
+    int16_t verifiedZeroRaw = 0;
+
+    // Verify hardware SET_CUR -> GET_CUR responsiveness (catches stubbed UAC2 FUs like TONEX Plug).
+    auto verifyVolumeChannel = [&](uint8_t ch) -> bool {
+        if (disconnected_.load(std::memory_order_acquire) || outState.ranges.empty()) {
+            return false;
+        }
+        const int16_t zeroRaw = clampAndQuantizeUac2Volume(uac2VolumeDbToRaw(0.0f), outState.ranges);
+        verifiedZeroRaw = zeroRaw;
+        // Pick a test value distinct from zeroRaw (handles cut-only, boost-only, and narrow ranges)
+        const int16_t candidates[] = {
+            clampAndQuantizeUac2Volume(uac2VolumeDbToRaw(-6.0f), outState.ranges),
+            clampAndQuantizeUac2Volume(uac2VolumeDbToRaw(-12.0f), outState.ranges),
+            clampAndQuantizeUac2Volume(uac2VolumeDbToRaw(+6.0f), outState.ranges),
+            outState.ranges.front().minRaw,
+            outState.ranges.back().maxRaw,
+        };
+        int16_t testRaw = zeroRaw;
+        for (int16_t c : candidates) {
+            if (c != zeroRaw && c != kUac2VolumeSilenceRaw) {
+                testRaw = c;
+                break;
+            }
+        }
+        if (testRaw == zeroRaw) {
+            return false;
+        }
+        if (setVolRaw(ch, testRaw) != 2) {
+            return false;
+        }
+        int16_t readBack = 0;
+        const int getRc = getVolRaw(ch, readBack);
+        // Restore 0 dB (nearest valid step) immediately regardless of read-back result
+        if (!disconnected_.load(std::memory_order_acquire)) {
+            setVolRaw(ch, zeroRaw);
+        }
+        if (getRc != 2) {
+            return false;
+        }
+        // Tolerance must be strictly smaller than half the step from zeroRaw so a stubbed FU
+        // returning zeroRaw can never falsely pass even on coarse-resolution ranges (e.g. 6 dB step).
+        const int32_t distFromZero = std::abs(static_cast<int32_t>(testRaw) - static_cast<int32_t>(zeroRaw));
+        const int32_t maxNonAmbiguousTol = std::max<int32_t>(0, (distFromZero - 1) / 2);
+        const int32_t tol = std::min<int32_t>(
+            std::max<int32_t>(64, static_cast<int32_t>(outState.resDb * 128.0f)),
+            maxNonAmbiguousTol);
+        return std::abs(static_cast<int32_t>(readBack) - static_cast<int32_t>(testRaw)) <= tol;
+    };
+
+    bool hwVolumeVerified = false;
+    if (outState.volumeWritable && !disconnected_.load(std::memory_order_acquire)) {
+        if (verifyVolumeChannel(targetVolCh)) {
+            hwVolumeVerified = true;
+        } else if (targetVolCh == 0u && ch1VolCapable && (volBits(1) == 0x03u) &&
+                   !disconnected_.load(std::memory_order_acquire)) {
+            std::vector<Uac2VolumeSubRange> ch1Ranges;
+            if (queryRangeOnChannel(1, ch1Ranges) && !ch1Ranges.empty()) {
+                outState.ranges = std::move(ch1Ranges);
+                summarizeUac2VolumeRanges(outState.ranges, outState.minDb, outState.maxDb, outState.resDb);
+            }
+            if (verifyVolumeChannel(1u)) {
+                targetVolCh = 1u;
+                outState.useMasterVolume = false;
+                hwVolumeVerified = true;
+            }
+        }
+        // Keep sibling channels aligned at verifiedZeroRaw when using per-channel volume
+        if (hwVolumeVerified && !outState.useMasterVolume && !disconnected_.load(std::memory_order_acquire)) {
+            for (uint8_t ch = 2; ch <= channels; ++ch) {
+                if (volBits(ch) == 0x03u) {
+                    setVolRaw(ch, verifiedZeroRaw);
+                }
+            }
+        }
+    }
+
+    // Query final GET_CUR Volume
+    if (outState.volumeReadable && !disconnected_.load(std::memory_order_acquire)) {
+        int16_t raw = 0;
+        if (getVolRaw(targetVolCh, raw) == 2) {
+            outState.currentDb = uac2VolumeRawToDb(raw);
+        }
+    }
+
+    // Probe Mute independently via a true round-trip toggle (SET_CUR(1)->GET_CUR==1, then SET_CUR(0)->GET_CUR==0).
+    // Safe because ISO streaming alt settings have not been activated yet.
+    outState.muteReadable = masterMuteCapable || ch1MuteCapable;
+    outState.useMasterMute = masterMuteCapable;
+    bool hwMuteVerified = false;
+    if (outState.muteReadable && !disconnected_.load(std::memory_order_acquire)) {
+        auto verifyMuteChannel = [&](uint8_t ch) -> bool {
+            if (setMuteVal(ch, true) != 1) {
+                return false;
+            }
+            bool mutedRead = false;
+            const int rc1 = queryMute(ch, mutedRead);
+            // Always restore unmuted immediately regardless of read-back result
+            int restoreRc = -1;
+            if (!disconnected_.load(std::memory_order_acquire)) {
+                restoreRc = setMuteVal(ch, false);
+            }
+            if (rc1 != 1 || !mutedRead || restoreRc != 1) {
+                return false;
+            }
+            bool unmutedRead = true;
+            if (queryMute(ch, unmutedRead) != 1) {
+                return false;
+            }
+            return !unmutedRead;
+        };
+
+        if (masterMuteCapable && muteBits(0) == 0x03u && verifyMuteChannel(0u)) {
+            outState.useMasterMute = true;
+            outState.muted = false;
+            hwMuteVerified = true;
+        } else if (ch1MuteCapable && muteBits(1) == 0x03u && verifyMuteChannel(1u)) {
+            outState.useMasterMute = false;
+            outState.muted = false;
+            hwMuteVerified = true;
+            for (uint8_t ch = 2; ch <= channels; ++ch) {
+                if (muteBits(ch) == 0x03u && !disconnected_.load(std::memory_order_acquire)) {
+                    setMuteVal(ch, false);
+                }
+            }
+        } else {
+            bool m = false;
+            if (queryMute(masterMuteCapable ? 0u : 1u, m) == 1) {
+                outState.muted = m;
+            }
+        }
+    }
+
+    outState.muteWritable = outState.useMasterMute
+        ? (muteBits(0) == 0x03u || (channels >= 1 && muteBits(1) == 0x03u))
+        : (channels >= 1 && muteBits(1) == 0x03u);
+
+    // If hardware FU ignored SET_CUR on read-back (or is read-only / partially stubbed),
+    // automatically engage native lock-free C++ DSP gain & mute so mixer controls remain functional.
+    if (!disconnected_.load(std::memory_order_acquire) && (!hwVolumeVerified || !hwMuteVerified)) {
+        // Ensure a partially working hardware FU is never left muted or attenuated behind SW DSP.
+        if (hwMuteVerified || hwVolumeVerified) {
+            for (uint8_t ch = 0; ch <= channels; ++ch) {
+                if (disconnected_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (muteBits(ch) == 0x03u) {
+                    setMuteVal(ch, false);
+                }
+                if (volBits(ch) == 0x03u) {
+                    setVolRaw(ch, verifiedZeroRaw);
+                }
+            }
+        }
+        engageSoftwareFallback("hardware read-back failed", hwVolumeVerified, hwMuteVerified);
+    }
+
+    UAC2_LOGI("Probed FU %u mixer (ch=%u, mode=%s, masterVol=%d, masterMute=%d): volRW=%d [%.2f..%.2f dB step %.2f, cur=%.2f] muteRW=%d muted=%d",
+              static_cast<unsigned>(featureUnitId),
+              static_cast<unsigned>(channels),
+              outState.softwareFallback ? "SW_DSP" : "HW_FU",
+              outState.useMasterVolume ? 1 : 0,
+              outState.useMasterMute ? 1 : 0,
+              outState.volumeWritable ? 1 : 0,
+              static_cast<double>(outState.minDb),
+              static_cast<double>(outState.maxDb),
+              static_cast<double>(outState.resDb),
+              static_cast<double>(outState.currentDb),
+              outState.muteWritable ? 1 : 0,
+              outState.muted ? 1 : 0);
+}
+
+bool Uac2CaptureSession::setFeatureUnitMuteLocked(
+    Uac2FeatureUnitMixerState& state,
+    bool muted,
+    std::atomic<float>& swGainTarget) {
+    if (controlClosed_ || !state.available || !state.muteWritable ||
+        stopRequested_.load(std::memory_order_acquire) ||
+        disconnected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (state.softwareFallback) {
+        state.muted = muted;
+        swGainTarget.store(uac2DbToLinearGain(state.currentDb, state.muted), std::memory_order_release);
+        return true;
+    }
+
+    libusb_device_handle* handle = wrapped_.handle();
+    if (!handle) {
+        return false;
+    }
+
+    const uint16_t wIndex = static_cast<uint16_t>(
+        (static_cast<uint16_t>(state.featureUnitId) << 8) | acInterface_);
+    uint8_t val[1] = { static_cast<uint8_t>(muted ? 0x01 : 0x00) };
+
+    auto sendMute = [&](uint8_t ch) -> int {
+        return libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuMuteControl << 8) | ch),
+            wIndex,
+            val,
+            sizeof(val),
+            kMixerControlTimeoutMs);
+    };
+
+    bool anyOk = false;
+    bool masterFailed = false;
+    if (state.useMasterMute) {
+        const int rc = sendMute(0);
+        if (rc == 1) {
+            anyOk = true;
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            return false;
+        } else {
+            masterFailed = true;
+            UAC2_LOGW("FU %u ch=0 SET_CUR MUTE(%d) failed: %d (%s); falling back to per-channel",
+                      static_cast<unsigned>(state.featureUnitId),
+                      muted ? 1 : 0,
+                      rc,
+                      rc < 0 ? libusb_error_name(rc) : "short");
+        }
+    }
+
+    if (!anyOk) {
+        for (uint8_t ch = 1; ch <= state.channels; ++ch) {
+            const int rc = sendMute(ch);
+            if (rc == 1) {
+                anyOk = true;
+            } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                disconnected_.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        if (anyOk && masterFailed) {
+            state.useMasterMute = false;
+        }
+    }
+
+    if (anyOk) {
+        state.muted = muted;
+    }
+    return anyOk;
+}
+
+bool Uac2CaptureSession::setFeatureUnitVolumeLocked(
+    Uac2FeatureUnitMixerState& state,
+    float volumeDb,
+    std::atomic<float>& swGainTarget) {
+    if (controlClosed_ || !state.available || !state.volumeWritable || state.ranges.empty() ||
+        stopRequested_.load(std::memory_order_acquire) ||
+        disconnected_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const int16_t rawRequested = uac2VolumeDbToRaw(volumeDb);
+    const int16_t quantizedRaw = clampAndQuantizeUac2Volume(rawRequested, state.ranges);
+
+    if (state.softwareFallback) {
+        state.currentDb = uac2VolumeRawToDb(quantizedRaw);
+        swGainTarget.store(uac2DbToLinearGain(state.currentDb, state.muted), std::memory_order_release);
+        return true;
+    }
+
+    libusb_device_handle* handle = wrapped_.handle();
+    if (!handle) {
+        return false;
+    }
+
+    const uint16_t u16 = static_cast<uint16_t>(quantizedRaw);
+    uint8_t payload[2] = {
+        static_cast<uint8_t>(u16 & 0xFFu),
+        static_cast<uint8_t>((u16 >> 8) & 0xFFu),
+    };
+
+    const uint16_t wIndex = static_cast<uint16_t>(
+        (static_cast<uint16_t>(state.featureUnitId) << 8) | acInterface_);
+
+    auto sendVol = [&](uint8_t ch) -> int {
+        return libusb_control_transfer(
+            handle,
+            LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE,
+            kUac2ReqCur,
+            static_cast<uint16_t>((kUac2FuVolumeControl << 8) | ch),
+            wIndex,
+            payload,
+            sizeof(payload),
+            kMixerControlTimeoutMs);
+    };
+
+    bool anyOk = false;
+    bool masterFailed = false;
+    if (state.useMasterVolume) {
+        const int rc = sendVol(0);
+        if (rc == 2) {
+            anyOk = true;
+        } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            disconnected_.store(true, std::memory_order_release);
+            return false;
+        } else {
+            masterFailed = true;
+            UAC2_LOGW("FU %u ch=0 SET_CUR VOLUME(%.2f dB) failed: %d (%s); falling back to per-channel",
+                      static_cast<unsigned>(state.featureUnitId),
+                      static_cast<double>(uac2VolumeRawToDb(quantizedRaw)),
+                      rc,
+                      rc < 0 ? libusb_error_name(rc) : "short");
+        }
+    }
+
+    if (!anyOk) {
+        for (uint8_t ch = 1; ch <= state.channels; ++ch) {
+            const int rc = sendVol(ch);
+            if (rc == 2) {
+                anyOk = true;
+            } else if (rc == LIBUSB_ERROR_NO_DEVICE) {
+                disconnected_.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        if (anyOk && masterFailed) {
+            state.useMasterVolume = false;
+        }
+    }
+
+    if (anyOk) {
+        state.currentDb = uac2VolumeRawToDb(quantizedRaw);
+    }
+    return anyOk;
+}
+
+Uac2HardwareMixerInfo Uac2CaptureSession::getHardwareMixerInfo() {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return mixerInfo_;
+}
+
+bool Uac2CaptureSession::setCaptureMute(bool muted) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitMuteLocked(mixerInfo_.capture, muted, captureSwGainTarget_);
+}
+
+bool Uac2CaptureSession::setCaptureVolumeDb(float volumeDb) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitVolumeLocked(mixerInfo_.capture, volumeDb, captureSwGainTarget_);
+}
+
+bool Uac2CaptureSession::setPlaybackMute(bool muted) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitMuteLocked(mixerInfo_.playback, muted, playbackSwGainTarget_);
+}
+
+bool Uac2CaptureSession::setPlaybackVolumeDb(float volumeDb) {
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    return setFeatureUnitVolumeLocked(mixerInfo_.playback, volumeDb, playbackSwGainTarget_);
+}
+
 Uac2CaptureStats Uac2CaptureSession::getStats() const noexcept {
     Uac2CaptureStats s;
     s.totalFramesCaptured = totalFramesCaptured_.load(std::memory_order_relaxed);
@@ -1898,6 +2603,12 @@ Uac2CaptureStats Uac2CaptureSession::getStats() const noexcept {
     s.playbackPacketsOk = playbackPacketsOk_.load(std::memory_order_relaxed);
     s.playbackPacketErrors = playbackPacketErrors_.load(std::memory_order_relaxed);
     s.feedbackPacketsOk = feedbackPacketsOk_.load(std::memory_order_relaxed);
+
+    const AaudioMonitorStats ms = monitor_.getStats();
+    s.monitorActive = ms.active;
+    s.monitorSampleRateHz = ms.sampleRateHz;
+    s.monitorUnderruns = ms.underruns;
+    s.monitorLatencyMicros = ms.latencyMicros;
     return s;
 }
 

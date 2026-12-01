@@ -1,10 +1,12 @@
 #pragma once
 
+#include "aaudio_monitor.h"
 #include "pcm_decoder.h"
 #include "pcm_encoder.h"
 #include "spsc_ring_buffer.h"
 #include "uac2_descriptors.h"
 #include "uac2_feedback_pacer.h"
+#include "uac2_mixer.h"
 #include "usb_context.h"
 
 #include <atomic>
@@ -90,6 +92,12 @@ struct Uac2CaptureStats {
     uint64_t playbackPacketsOk = 0;
     uint64_t playbackPacketErrors = 0;
     uint64_t feedbackPacketsOk = 0;
+
+    // Live cross-clock AAudio + ASRC monitor telemetry
+    bool monitorActive = false;
+    uint32_t monitorSampleRateHz = 0;
+    uint64_t monitorUnderruns = 0;
+    uint64_t monitorLatencyMicros = 0;
 };
 
 // Real-time userspace UAC2 Full-Duplex (Isochronous IN + OUT + Feedback IN) engine.
@@ -101,16 +109,20 @@ struct Uac2CaptureStats {
 //   concurrent async URB pools (ISO IN, ISO OUT, and ISO Feedback IN).
 // - All three libusb ISO completion callbacks run exclusively on the single USB event thread
 //   with ZERO heap allocations, ZERO mutex locks, ZERO JNI calls, and ZERO per-packet logging:
-//     * ISO IN decodes PCM into capture SpscAudioRingBuffer (`ring_`).
+//     * ISO IN decodes PCM into capture SpscAudioRingBuffer (`ring_`) and optionally directly
+//       into `monitorRing_` for zero-JNI-hop ASRC + AAudio live monitoring.
 //     * ISO Feedback IN parses 16.16/10.14 feedback into `feedbackPacer_`.
 //     * ISO OUT pulls frames from playback SpscAudioRingBuffer (`playbackRing_`), encodes via
 //       `pcm_encoder` at exact packet lengths paced by `feedbackPacer_`, and cleanly zero-fills
 //       silence whenever idle or underrunning (never stalls USB).
 // - Audio threads pull captured frames via readSamples() and push playback frames via
 //   writePlaybackSamples(), while UI threads poll lock-free telemetry via getStats().
-// - stop() cleanly cancels & drains all URB pools, joins the USB event thread, restores alt 0
-//   on AS IN and AS OUT, releases interfaces, re-attaches AC interface first (auto-reclaiming
-//   sibling AS interfaces for Linux snd-usb-audio), and calls libusb_close() and libusb_exit().
+// - Hardware mixer control transfers (Feature Units FU 2 & FU 5) execute off the RT ISO thread
+//   under `controlMutex_` and never race with `teardownUsbResourcesLocked()`.
+// - stop() cleanly stops AAudio live monitoring, cancels & drains all URB pools, joins the USB
+//   event thread, restores alt 0 on AS IN and AS OUT, releases interfaces, re-attaches AC
+//   interface first (auto-reclaiming sibling AS interfaces for Linux snd-usb-audio), and calls
+//   libusb_close() and libusb_exit().
 //   The caller (Kotlin) MUST close UsbDeviceConnection ONLY after stop() returns.
 class Uac2CaptureSession {
 public:
@@ -138,6 +150,18 @@ public:
     // end-of-playback so draining the remaining queued frames transitions to silence with 0
     // spurious underruns.
     size_t writePlaybackSamples(const float* interleaved, size_t numFrames) noexcept;
+
+    // Pure NDK AAudio + ASRC live monitor controls (safe to call from control/IO threads).
+    bool startAudioMonitor(int32_t outputDeviceId, float gain);
+    void stopAudioMonitor();
+    void setAudioMonitorGain(float gain) noexcept;
+
+    // Thread-synchronized hardware Feature Unit mixer controls (off RT ISO thread).
+    Uac2HardwareMixerInfo getHardwareMixerInfo();
+    bool setCaptureMute(bool muted);
+    bool setCaptureVolumeDb(float volumeDb);
+    bool setPlaybackMute(bool muted);
+    bool setPlaybackVolumeDb(float volumeDb);
 
     // Thread-safe lock-free telemetry snapshot.
     Uac2CaptureStats getStats() const noexcept;
@@ -168,22 +192,42 @@ private:
     void handleIsoFeedbackCompletion(UrbSlot& slot, libusb_transfer* transfer) noexcept;
     void fillPlaybackTransfer(UrbSlot& slot, libusb_transfer* transfer) noexcept;
 
+    void probeFeatureUnitMixerLocked(
+        libusb_device_handle* handle,
+        uint8_t featureUnitId,
+        uint8_t channels,
+        const Uac2FeatureUnit* fuDesc,
+        bool isCapturePath,
+        Uac2FeatureUnitMixerState& outState);
+    bool setFeatureUnitMuteLocked(
+        Uac2FeatureUnitMixerState& state,
+        bool muted,
+        std::atomic<float>& swGainTarget);
+    bool setFeatureUnitVolumeLocked(
+        Uac2FeatureUnitMixerState& state,
+        float volumeDb,
+        std::atomic<float>& swGainTarget);
+
     void usbThreadMain();
     void teardownUsbResourcesLocked();
 
     std::mutex lifecycleMutex_;
+    std::mutex controlMutex_;       // Guards UAC2 control transfers & mixerInfo_ against teardown; NEVER acquired on RT threads
     std::mutex playbackWriteMutex_; // Producer-side guard only; NEVER acquired on usbThread_
     UsbContext ctx_;
     WrappedUsbDevice wrapped_;
     SpscAudioRingBuffer ring_;
     SpscAudioRingBuffer playbackRing_;
+    SpscAudioRingBuffer monitorRing_; // Dedicated lock-free stereo ring for zero-JNI-hop ASRC + AAudio monitor
     Uac2FeedbackPacer feedbackPacer_;
+    AaudioLiveMonitor monitor_;
     std::vector<UrbSlot> urbs_;
     std::vector<UrbSlot> outUrbs_;
     std::vector<UrbSlot> fbUrbs_;
     std::thread usbThread_;
 
     // Capture stream geometry (immutable while usbThread_ is running)
+    uint32_t sampleRateHz_ = 0;
     uint8_t acInterface_ = 0;
     uint8_t asInInterface_ = 0;
     uint8_t activeAltSetting_ = 0;
@@ -212,8 +256,14 @@ private:
     uint8_t feedbackInterval_ = 0;
     uint32_t feedbackPacketsPerUrb_ = 0;
 
-    // RT thread playback active tracking (accessed exclusively on usbThread_)
+    // Hardware mixer state & control gate (protected by controlMutex_)
+    bool controlClosed_ = true;
+    Uac2HardwareMixerInfo mixerInfo_{};
+
+    // RT thread playback active & smoothed software DSP gain tracking (accessed exclusively on usbThread_)
     bool playbackHadAudio_ = false;
+    float captureSwGainCurrent_ = 1.0f;
+    float playbackSwGainCurrent_ = 1.0f;
 
     // Interface claim/detach bookkeeping (protected by lifecycleMutex_)
     bool acDetached_ = false;
@@ -240,6 +290,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> disconnected_{false};
     std::atomic<bool> playbackProducerActive_{false};
+    std::atomic<bool> monitorFeedEnabled_{false};
+    std::atomic<float> captureSwGainTarget_{1.0f};
+    std::atomic<float> playbackSwGainTarget_{1.0f};
     std::atomic<uint32_t> inFlightCount_{0};
     std::atomic<int32_t> lastErrorCode_{0};
 

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">TONEX UAC2 Full-Duplex</string>
+    <string name="app_name">TONEX UAC2 Audio SDK</string>
     <string name="scan_usb">Scan USB</string>
     <string name="probe_device">Probe Device</string>
     <string name="copy_json">Copy JSON</string>
@@ -10,17 +10,26 @@
 
     <string name="start_capture">Start Full-Duplex</string>
     <string name="stop_capture">Stop Full-Duplex</string>
-    <string name="record_10s_wav">Record 10s WAV</string>
+    <string name="record_10s_wav">Record WAV</string>
     <string name="stop_recording">Stop Rec</string>
     <string name="play_last_wav">Play Last WAV</string>
     <string name="stop_playback">Stop Playback</string>
     <string name="share_wav">Share WAV</string>
     <string name="start_tone">440 Hz Tone</string>
     <string name="stop_tone">Stop Tone</string>
+    <string name="load_backing_track">Load Backing Track</string>
+    <string name="play_backing_track">Play Track</string>
+    <string name="stop_backing_track">Stop Track</string>
+    <string name="refresh_outputs">Refresh</string>
+    <string name="mute">Mute</string>
     <string name="monitor_thru">Monitor Thru (Capture → TONEX Headphones, -6 dB)</string>
     <string name="record_24bit_wav">Record 24-bit PCM WAV (off = 16-bit PCM)</string>
-    <string name="loop_wav">Loop WAV Playback (for 60s+ full-duplex soak)</string>
-    <string name="route_phone_speaker">Route WAV to Phone Speaker (no USB unplugging)</string>
-    <string name="capture_idle">Idle — tap Start Full-Duplex to stream UAC2 ISO IN + OUT audio.</string>
+    <string name="mix_backing_into_wav">Mix Backing Track into WAV Recording (off = guitar only)</string>
+    <string name="loop_wav">Loop Backing Track / WAV Playback</string>
+    <string name="route_phone_speaker">Route Last WAV to Phone Speaker (no USB unplug)</string>
+    <string name="capture_idle">Idle — tap Start Full-Duplex to stream UAC2 ISO IN + OUT audio (Foreground Service auto-enabled).</string>
     <string name="no_wav_yet">No WAV recorded yet.</string>
+    <string name="no_backing_track">No backing track loaded (supports WAV 16/24/32-bit, MP3, M4A, FLAC with auto-resampling).</string>
+    <string name="monitor_idle">Monitor: OFF — start streaming &amp; choose Speaker / Bluetooth / Wired Headset.</string>
+    <string name="mixer_idle">Start Full-Duplex to query TONEX Plug Feature Units (FU 2 Capture / FU 5 Playback).</string>
 </resources>

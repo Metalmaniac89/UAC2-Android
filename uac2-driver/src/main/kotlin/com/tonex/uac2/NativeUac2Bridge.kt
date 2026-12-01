@@ -71,6 +71,42 @@ object NativeUac2Bridge {
         outStats: LongArray,
     ): Boolean = nativeGetCaptureStats(sessionHandle, outStats)
 
+    fun startAudioMonitor(
+        sessionHandle: Long,
+        outputDeviceId: Int,
+        gain: Float,
+    ): Boolean = sessionHandle > 0L && nativeStartAudioMonitor(sessionHandle, outputDeviceId, gain)
+
+    fun stopAudioMonitor(sessionHandle: Long) {
+        if (sessionHandle > 0L) {
+            nativeStopAudioMonitor(sessionHandle)
+        }
+    }
+
+    fun setAudioMonitorGain(sessionHandle: Long, gain: Float) {
+        if (sessionHandle > 0L) {
+            nativeSetAudioMonitorGain(sessionHandle, gain)
+        }
+    }
+
+    fun getHardwareMixerInfo(sessionHandle: Long): Uac2HardwareMixerInfo {
+        if (sessionHandle <= 0L) return Uac2HardwareMixerInfo()
+        val json = nativeGetHardwareMixerInfo(sessionHandle)
+        return Uac2HardwareMixerInfo.fromJson(json)
+    }
+
+    fun setCaptureMute(sessionHandle: Long, muted: Boolean): Boolean =
+        sessionHandle > 0L && nativeSetCaptureMute(sessionHandle, muted)
+
+    fun setCaptureVolumeDb(sessionHandle: Long, volumeDb: Float): Boolean =
+        sessionHandle > 0L && nativeSetCaptureVolumeDb(sessionHandle, volumeDb)
+
+    fun setPlaybackMute(sessionHandle: Long, muted: Boolean): Boolean =
+        sessionHandle > 0L && nativeSetPlaybackMute(sessionHandle, muted)
+
+    fun setPlaybackVolumeDb(sessionHandle: Long, volumeDb: Float): Boolean =
+        sessionHandle > 0L && nativeSetPlaybackVolumeDb(sessionHandle, volumeDb)
+
     fun stopCapture(sessionHandle: Long) {
         if (sessionHandle > 0L) {
             nativeStopCapture(sessionHandle)
@@ -123,6 +159,49 @@ object NativeUac2Bridge {
     private external fun nativeGetCaptureStats(
         sessionHandle: Long,
         outStats: LongArray,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeStartAudioMonitor(
+        sessionHandle: Long,
+        outputDeviceId: Int,
+        gain: Float,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeStopAudioMonitor(sessionHandle: Long)
+
+    @JvmStatic
+    private external fun nativeSetAudioMonitorGain(
+        sessionHandle: Long,
+        gain: Float,
+    )
+
+    @JvmStatic
+    private external fun nativeGetHardwareMixerInfo(sessionHandle: Long): String
+
+    @JvmStatic
+    private external fun nativeSetCaptureMute(
+        sessionHandle: Long,
+        muted: Boolean,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeSetCaptureVolumeDb(
+        sessionHandle: Long,
+        volumeDb: Float,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeSetPlaybackMute(
+        sessionHandle: Long,
+        muted: Boolean,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeSetPlaybackVolumeDb(
+        sessionHandle: Long,
+        volumeDb: Float,
     ): Boolean
 
     @JvmStatic

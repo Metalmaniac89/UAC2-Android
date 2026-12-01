@@ -137,16 +137,37 @@ data class Uac2CaptureStats(
     val playbackPacketsOk: Long = 0L,
     val playbackPacketErrors: Long = 0L,
     val feedbackPacketsOk: Long = 0L,
+    val monitorActive: Boolean = false,
+    val monitorSampleRateHz: Int = 0,
+    val monitorUnderruns: Long = 0L,
+    val monitorLatencyMs: Double = 0.0,
 ) {
     companion object {
         const val LEGACY_STATS_ARRAY_SIZE = 12
-        const val STATS_ARRAY_SIZE = 20
+        const val FULL_DUPLEX_STATS_ARRAY_SIZE = 20
+        const val STATS_ARRAY_SIZE = 24
+
+        val EMPTY = Uac2CaptureStats(
+            totalFramesCaptured = 0L,
+            totalPacketsOk = 0L,
+            totalPacketsEmpty = 0L,
+            totalPacketErrors = 0L,
+            totalTransferErrors = 0L,
+            ringOverruns = 0L,
+            ringDroppedFrames = 0L,
+            ringAvailableFrames = 0,
+            inFlightUrbs = 0,
+            running = false,
+            disconnected = false,
+            lastErrorCode = 0,
+        )
 
         fun fromLongArray(raw: LongArray): Uac2CaptureStats {
             require(raw.size >= LEGACY_STATS_ARRAY_SIZE) {
                 "Expected stats array of length >= $LEGACY_STATS_ARRAY_SIZE, got ${raw.size}"
             }
-            val hasFullDuplex = raw.size >= STATS_ARRAY_SIZE
+            val hasFullDuplex = raw.size >= FULL_DUPLEX_STATS_ARRAY_SIZE
+            val hasMonitor = raw.size >= STATS_ARRAY_SIZE
             return Uac2CaptureStats(
                 totalFramesCaptured = raw[0],
                 totalPacketsOk = raw[1],
@@ -168,6 +189,10 @@ data class Uac2CaptureStats(
                 playbackPacketsOk = if (hasFullDuplex) raw[17] else 0L,
                 playbackPacketErrors = if (hasFullDuplex) raw[18] else 0L,
                 feedbackPacketsOk = if (hasFullDuplex) raw[19] else 0L,
+                monitorActive = if (hasMonitor) raw[20] != 0L else false,
+                monitorSampleRateHz = if (hasMonitor) raw[21].toInt() else 0,
+                monitorUnderruns = if (hasMonitor) raw[22] else 0L,
+                monitorLatencyMs = if (hasMonitor) raw[23].toDouble() / 1000.0 else 0.0,
             )
         }
     }

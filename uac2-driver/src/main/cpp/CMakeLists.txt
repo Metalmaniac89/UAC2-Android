@@ -21,6 +21,10 @@ add_library(uac2_core STATIC
     uac2_feedback_pacer.h
     wav_writer.cpp
     wav_writer.h
+    asrc_resampler.cpp
+    asrc_resampler.h
+    uac2_mixer.cpp
+    uac2_mixer.h
 )
 
 target_include_directories(uac2_core PUBLIC
@@ -80,6 +84,7 @@ if(ANDROID)
     )
 
     find_library(ANDROID_LOG_LIB log REQUIRED)
+    find_library(ANDROID_AAUDIO_LIB aaudio REQUIRED)
     target_link_libraries(usb1.0 PUBLIC ${ANDROID_LOG_LIB})
 
     add_library(uac2_driver SHARED
@@ -87,6 +92,8 @@ if(ANDROID)
         usb_context.h
         uac2_probe.cpp
         uac2_probe.h
+        aaudio_monitor.cpp
+        aaudio_monitor.h
         uac2_capture.cpp
         uac2_capture.h
         jni_bridge.cpp
@@ -112,6 +119,7 @@ if(ANDROID)
     target_link_libraries(uac2_driver PRIVATE
         uac2_core
         usb1.0
+        ${ANDROID_AAUDIO_LIB}
         ${ANDROID_LOG_LIB}
     )
 endif()
@@ -141,4 +149,15 @@ if(UAC2_BUILD_TESTS)
     )
     target_link_libraries(test_uac2_audio_pipeline PRIVATE uac2_core Threads::Threads)
     add_test(NAME uac2_audio_pipeline_tests COMMAND test_uac2_audio_pipeline)
+
+    add_executable(test_uac2_asrc_mixer
+        tests/test_uac2_asrc_mixer.cpp
+    )
+    target_compile_options(test_uac2_asrc_mixer PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+    target_link_libraries(test_uac2_asrc_mixer PRIVATE uac2_core)
+    add_test(NAME uac2_asrc_mixer_tests COMMAND test_uac2_asrc_mixer)
 endif()

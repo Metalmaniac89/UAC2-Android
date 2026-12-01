@@ -1,9 +1,11 @@
 package com.tonex.uac2.sample
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
@@ -12,38 +14,48 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
-import com.tonex.uac2.AudioLevelMeter
+import com.tonex.uac2.AudioOutputDeviceHelper
+import com.tonex.uac2.BackingTrackLoader
+import com.tonex.uac2.MonitorOutputDevice
 import com.tonex.uac2.NativeUac2Bridge
 import com.tonex.uac2.StereoAudioLevels
+import com.tonex.uac2.TonexUac2Client
 import com.tonex.uac2.Uac2CaptureConfig
-import com.tonex.uac2.Uac2CaptureSession
+import com.tonex.uac2.Uac2CaptureStartResult
 import com.tonex.uac2.Uac2CaptureStats
 import com.tonex.uac2.Uac2DeviceInfo
+import com.tonex.uac2.Uac2HardwareMixerInfo
+import com.tonex.uac2.Uac2MixerChannelInfo
 import com.tonex.uac2.Uac2ProbeReport
-import com.tonex.uac2.Uac2UsbManager
+import com.tonex.uac2.Uac2SessionState
 import com.tonex.uac2.WavFileReader
-import com.tonex.uac2.WavFileWriter
 import com.tonex.uac2.WavFormat
 import com.tonex.uac2.sample.databinding.ActivityMainBinding
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,56 +63,53 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.PI
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
-class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
-
-    private enum class PendingPermissionAction {
-        NONE,
-        PROBE,
-        CAPTURE,
-    }
-
-    private enum class PlaybackMode {
-        NONE,
-        USB_WAV,
-        USB_TONE,
-        SPEAKER_MEDIA_PLAYER,
-        SPEAKER_AUDIO_TRACK,
-    }
+class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private lateinit var usbManager: Uac2UsbManager
+    private lateinit var client: TonexUac2Client
 
     private var selectedDevice: Uac2DeviceInfo? = null
     private var lastReport: Uac2ProbeReport? = null
-    private var pendingAction = PendingPermissionAction.NONE
-
     private var probeInProgress = false
-    private var captureStarting = false
-    private var captureStopping = false
-    private var capturingDeviceId: Int? = null
-    private var captureJob: Job? = null
-    @Volatile
-    private var activeSession: Uac2CaptureSession? = null
 
-    private val recordingRequested = AtomicBoolean(false)
-    private val record24BitEnabled = AtomicBoolean(false)
-    private val loopWavEnabled = AtomicBoolean(false)
-    private val monitorThruEnabled = AtomicBoolean(false)
+    private var monitorOutputs: List<MonitorOutputDevice> = listOf(MonitorOutputDevice.OFF)
+    private var selectedMonitorOutput: MonitorOutputDevice = MonitorOutputDevice.OFF
+    private var appliedMonitorDeviceId: Int = MonitorOutputDevice.OFF_DEVICE_ID
+    private var monitorSwitchInFlight = false
+    private var suppressMixerCallbacks = false
+    private var suppressMonitorThruCallback = false
+    private var isDraggingCaptureVol = false
+    private var isDraggingPlaybackVol = false
+    private var lastCaptureVolPushMs = 0L
+    private var lastPlaybackVolPushMs = 0L
+    private var lastCaptureVolSentDb = Float.NaN
+    private var lastPlaybackVolSentDb = Float.NaN
+    private var lastMixerInfo: Uac2HardwareMixerInfo? = null
 
+    private var stagedBackingTrack: BackingTrackLoader.StagedTrack? = null
     private var lastWavFile: File? = null
     @Volatile
-    private var currentlyPlayingWavFile: File? = null
+    private var loopPlaybackEnabled = false
 
-    private var playbackMode: PlaybackMode = PlaybackMode.NONE
-    private var playbackJob: Job? = null
-    private var mediaPlayer: MediaPlayer? = null
+    private var speakerPlaybackJob: Job? = null
+    private var speakerMediaPlayer: MediaPlayer? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        Log.i(TAG, "POST_NOTIFICATIONS runtime permission granted=$granted")
+    }
+
+    private val backingTrackPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onBackingTrackPicked(uri)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -116,138 +125,314 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
             insets
         }
 
-        usbManager = Uac2UsbManager(this)
-        usbManager.register(this)
+        client = TonexUac2Client(applicationContext)
 
         val libusbVersion = runCatching { NativeUac2Bridge.getLibusbVersion() }
             .getOrElse { "LOAD ERROR: ${it.message}" }
-        binding.tvLibusbVersion.text = "Native libusb: $libusbVersion (Milestone 2 Full-Duplex)"
+        binding.tvLibusbVersion.text = "Native libusb: $libusbVersion (Milestone 3 ASRC + SDK)"
 
-        binding.btnScan.setOnClickListener { refreshDevices() }
-        binding.btnProbe.setOnClickListener { startProbeFlow() }
-        binding.btnCopyJson.setOnClickListener { copyJsonToClipboard() }
-        binding.btnShareReport.setOnClickListener { shareJsonReport() }
+        wireButtonsAndControls()
+        observeClientFlows()
 
-        binding.btnToggleCapture.setOnClickListener { toggleCaptureFlow() }
-        binding.btnRecordWav.setOnClickListener { toggleWavRecording() }
-        binding.btnPlayWav.setOnClickListener { toggleWavPlayback() }
-        binding.btnTestTone.setOnClickListener { toggleTestTone() }
-        binding.btnShareWav.setOnClickListener { shareLastWav() }
-
-        binding.swWav24Bit.setOnCheckedChangeListener { _, isChecked ->
-            record24BitEnabled.set(isChecked)
-        }
-        binding.swLoopWav.setOnCheckedChangeListener { _, isChecked ->
-            loopWavEnabled.set(isChecked)
-            mediaPlayer?.let { mp -> runCatching { mp.isLooping = isChecked } }
-        }
-        binding.swMonitorThru.setOnCheckedChangeListener { _, isChecked ->
-            if (isChecked) {
-                val previousUsbPlayback =
-                    if (playbackMode == PlaybackMode.USB_WAV || playbackMode == PlaybackMode.USB_TONE) {
-                        val prev = stopAllPlaybackInternal()
-                        if (!isDestroyed && !isFinishing) {
-                            updateCaptureButtons()
-                        }
-                        prev
-                    } else {
-                        null
-                    }
-                if (previousUsbPlayback != null && !previousUsbPlayback.isCompleted) {
-                    lifecycleScope.launch {
-                        previousUsbPlayback.join()
-                        if (!isDestroyed && !isFinishing &&
-                            binding.swMonitorThru.isChecked &&
-                            activeSession?.isOpen == true &&
-                            activeSession?.isPlaybackEnabled == true &&
-                            playbackMode != PlaybackMode.USB_WAV &&
-                            playbackMode != PlaybackMode.USB_TONE
-                        ) {
-                            monitorThruEnabled.set(true)
-                        }
-                    }
-                } else {
-                    monitorThruEnabled.set(true)
-                }
-            } else {
-                monitorThruEnabled.set(false)
-                activeSession?.finishPlayback()
-            }
-        }
-
+        refreshMonitorOutputs()
         restoreLatestRecordedWav()
-        refreshDevices(preferredDeviceFromIntent(intent))
-        updateCaptureButtons()
+        client.refreshDevices()
+        preferredDeviceFromIntent(intent)?.let { selectPreferredDevice(it) }
+        updateUiButtons()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        loopPlaybackEnabled = binding.swLoopWav.isChecked
+        client.setLoopPlayback(loopPlaybackEnabled)
+        client.setMixBackingTrackIntoRecording(binding.swMixBackingIntoWav.isChecked)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        refreshDevices(preferredDeviceFromIntent(intent))
+        client.refreshDevices()
+        preferredDeviceFromIntent(intent)?.let { selectPreferredDevice(it) }
     }
 
     override fun onDestroy() {
-        monitorThruEnabled.set(false)
-        stopAllPlayback()
-        recordingRequested.set(false)
-        captureJob?.cancel()
-        val session = activeSession
-        activeSession = null
-        if (session != null) {
-            // Guarantee native stop + libusb_close() + UsbDeviceConnection.close() off UI thread
-            // if the coroutine hasn't already torn it down. Uac2CaptureSession.stop() is synchronized
-            // and idempotent across concurrent callers.
-            Thread({ session.stop() }, "uac2-destroy-stop").start()
-        }
-        usbManager.unregister()
+        stopSpeakerPlayback()
+        client.close()
         super.onDestroy()
     }
 
-    override fun onDeviceAttached(device: Uac2DeviceInfo) {
-        runOnUiThread {
-            if (isDestroyed || isFinishing) return@runOnUiThread
-            Toast.makeText(this, "Attached: ${device.displayName}", Toast.LENGTH_SHORT).show()
-            refreshDevices(device.usbDevice)
+    private fun wireButtonsAndControls() {
+        binding.btnScan.setOnClickListener {
+            client.refreshDevices()
+            refreshMonitorOutputs()
         }
-    }
+        binding.btnProbe.setOnClickListener { runProbeFlow() }
+        binding.btnCopyJson.setOnClickListener { copyJsonToClipboard() }
+        binding.btnShareReport.setOnClickListener { shareJsonReport() }
 
-    override fun onDeviceDetached(device: UsbDevice) {
-        runOnUiThread {
-            if (isDestroyed || isFinishing) return@runOnUiThread
-            Toast.makeText(this, "Detached: ${device.deviceName}", Toast.LENGTH_SHORT).show()
-            pendingAction = PendingPermissionAction.NONE
-            if (capturingDeviceId == device.deviceId || activeSession?.usbDevice?.deviceId == device.deviceId) {
-                stopCapture("USB device unplugged — stopped cleanly.")
+        binding.btnToggleCapture.setOnClickListener { toggleFullDuplexFlow() }
+        binding.btnRecordWav.setOnClickListener { toggleWavRecording() }
+
+        // Live Monitor Output selector + gain
+        binding.btnRefreshOutputs.setOnClickListener { refreshMonitorOutputs() }
+        binding.spMonitorOutput.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val target = monitorOutputs.getOrNull(position) ?: MonitorOutputDevice.OFF
+                val changed = target.deviceId != selectedMonitorOutput.deviceId
+                selectedMonitorOutput = target
+                if (changed || target.deviceId != appliedMonitorDeviceId) {
+                    applyMonitorSelectionIfStreaming(force = false)
+                }
             }
-            refreshDevices()
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        binding.sbMonitorGain.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                binding.tvMonitorGain.text = "$progress%"
+                client.setMonitorGain(progress / 100.0f)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        // Hardware Mixer (FU 2 Capture & FU 5 Playback)
+        binding.swCaptureMute.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressMixerCallbacks) return@setOnCheckedChangeListener
+            lifecycleScope.launch {
+                val ok = client.setCaptureMute(isChecked)
+                if (!ok && !isDestroyed && !isFinishing) {
+                    renderHardwareMixer(lastMixerInfo)
+                    Toast.makeText(this@MainActivity, "Capture mute not supported by device", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        binding.swPlaybackMute.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressMixerCallbacks) return@setOnCheckedChangeListener
+            lifecycleScope.launch {
+                val ok = client.setPlaybackMute(isChecked)
+                if (!ok && !isDestroyed && !isFinishing) {
+                    renderHardwareMixer(lastMixerInfo)
+                    Toast.makeText(this@MainActivity, "Playback mute not supported by device", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        binding.sbCaptureVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser || suppressMixerCallbacks) return
+                val ch = lastMixerInfo?.capture ?: return
+                val db = progressToDb(progress, ch)
+                binding.tvCaptureVolLabel.text = formatMixerLabel("Capture", ch, db)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastCaptureVolPushMs >= MIXER_DRAG_THROTTLE_MS && db != lastCaptureVolSentDb) {
+                    lastCaptureVolPushMs = now
+                    lastCaptureVolSentDb = db
+                    lifecycleScope.launch { client.setCaptureVolumeDb(db) }
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isDraggingCaptureVol = true
+                lastCaptureVolSentDb = Float.NaN
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isDraggingCaptureVol = false
+                val ch = lastMixerInfo?.capture ?: return
+                val db = progressToDb(seekBar?.progress ?: binding.sbCaptureVolume.progress, ch)
+                binding.tvCaptureVolLabel.text = formatMixerLabel("Capture", ch, db)
+                lastCaptureVolSentDb = db
+                lifecycleScope.launch { client.setCaptureVolumeDb(db) }
+            }
+        })
+        binding.sbPlaybackVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser || suppressMixerCallbacks) return
+                val ch = lastMixerInfo?.playback ?: return
+                val db = progressToDb(progress, ch)
+                binding.tvPlaybackVolLabel.text = formatMixerLabel("Playback", ch, db)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPlaybackVolPushMs >= MIXER_DRAG_THROTTLE_MS && db != lastPlaybackVolSentDb) {
+                    lastPlaybackVolPushMs = now
+                    lastPlaybackVolSentDb = db
+                    lifecycleScope.launch { client.setPlaybackVolumeDb(db) }
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isDraggingPlaybackVol = true
+                lastPlaybackVolSentDb = Float.NaN
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isDraggingPlaybackVol = false
+                val ch = lastMixerInfo?.playback ?: return
+                val db = progressToDb(seekBar?.progress ?: binding.sbPlaybackVolume.progress, ch)
+                binding.tvPlaybackVolLabel.text = formatMixerLabel("Playback", ch, db)
+                lastPlaybackVolSentDb = db
+                lifecycleScope.launch { client.setPlaybackVolumeDb(db) }
+            }
+        })
+
+        // Backing track picker & playback controls
+        binding.btnLoadBackingTrack.setOnClickListener {
+            backingTrackPickerLauncher.launch(arrayOf("audio/*"))
+        }
+        binding.btnPlayBackingTrack.setOnClickListener { toggleBackingTrackPlayback() }
+        binding.btnPlayWav.setOnClickListener { toggleLastWavPlayback() }
+        binding.btnTestTone.setOnClickListener { toggleTestTone() }
+        binding.btnShareWav.setOnClickListener { shareLastWav() }
+
+        binding.swLoopWav.setOnCheckedChangeListener { _, isChecked ->
+            loopPlaybackEnabled = isChecked
+            client.setLoopPlayback(isChecked)
+            speakerMediaPlayer?.let { mp -> runCatching { mp.isLooping = isChecked } }
+        }
+        binding.swMonitorThru.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressMonitorThruCallback) return@setOnCheckedChangeListener
+            client.setMonitorThruEnabled(isChecked)
+        }
+        binding.swMixBackingIntoWav.setOnCheckedChangeListener { _, isChecked ->
+            client.setMixBackingTrackIntoRecording(isChecked)
         }
     }
 
-    override fun onPermissionResult(device: Uac2DeviceInfo?, granted: Boolean) {
-        runOnUiThread {
-            if (isDestroyed || isFinishing) return@runOnUiThread
-            val action = pendingAction
-            pendingAction = PendingPermissionAction.NONE
-            refreshDevices(device?.usbDevice)
+    private fun observeClientFlows() {
+        lifecycleScope.launch {
+            client.attachedDevices.collectLatest { devices ->
+                val prevId = selectedDevice?.deviceId
+                selectedDevice = devices.firstOrNull { it.deviceId == prevId } ?: devices.firstOrNull()
+                if (devices.isEmpty()) {
+                    binding.tvDeviceStatus.text = getString(R.string.no_device)
+                } else {
+                    binding.tvDeviceStatus.text = devices.joinToString("\n\n") { d ->
+                        val marker = if (d.deviceId == selectedDevice?.deviceId) "> " else "  "
+                        buildString {
+                            append(marker).append(d.displayName)
+                            append("\n  path=${d.deviceName} ifaces=${d.uniqueInterfaceCount} (${d.altInterfaceCount} alts) uac2=${d.hasUac2Interface}")
+                            append("\n  permission=${if (d.hasPermission) "GRANTED" else "NOT GRANTED"}")
+                        }
+                    }
+                }
+                updateUiButtons()
+            }
+        }
 
-            if (granted && device != null) {
-                Toast.makeText(this, "USB permission granted", Toast.LENGTH_SHORT).show()
-                when (action) {
-                    PendingPermissionAction.PROBE -> runNativeProbe(device)
-                    PendingPermissionAction.CAPTURE -> startCapture(device)
-                    PendingPermissionAction.NONE -> Unit
-                }
-            } else {
-                when (action) {
-                    PendingPermissionAction.PROBE -> {
-                        binding.tvSummary.text = "USB permission was denied or cancelled."
+        lifecycleScope.launch {
+            client.sessionState.collectLatest { state ->
+                when (state) {
+                    is Uac2SessionState.Idle -> {
+                        appliedMonitorDeviceId = MonitorOutputDevice.OFF_DEVICE_ID
+                        monitorSwitchInFlight = false
+                        binding.tvCaptureFormat.text = getString(R.string.capture_idle)
+                        binding.tvMonitorStatus.text = getString(R.string.monitor_idle)
+                        resetMetersUi()
                     }
-                    PendingPermissionAction.CAPTURE -> {
-                        binding.tvCaptureFormat.text = "USB permission was denied or cancelled."
+                    is Uac2SessionState.PermissionPending -> {
+                        binding.tvCaptureFormat.text =
+                            "Requesting Android USB permission for ${state.deviceName}..."
                     }
-                    PendingPermissionAction.NONE -> Unit
+                    is Uac2SessionState.Starting -> {
+                        binding.tvCaptureFormat.text =
+                            "Starting native UAC2 full-duplex stream on ${state.deviceName}..."
+                    }
+                    is Uac2SessionState.Streaming -> {
+                        val info = state.streamInfo
+                        val modeTag = if (info.playbackEnabled) "FULL-DUPLEX" else "CAPTURE-ONLY"
+                        binding.tvCaptureFormat.text =
+                            "$modeTag (FGS active): ${info.formatSummary()}" +
+                                if (info.hasClockValid) " | clockValid=${info.clockValid}" else ""
+                        if (!selectedMonitorOutput.isOff) {
+                            applyMonitorSelectionIfStreaming(force = true)
+                        } else {
+                            appliedMonitorDeviceId = MonitorOutputDevice.OFF_DEVICE_ID
+                        }
+                    }
+                    is Uac2SessionState.Error -> {
+                        appliedMonitorDeviceId = MonitorOutputDevice.OFF_DEVICE_ID
+                        monitorSwitchInFlight = false
+                        binding.tvCaptureFormat.text = "Error: ${state.reason}"
+                        Toast.makeText(this@MainActivity, state.reason, Toast.LENGTH_LONG).show()
+                    }
                 }
-                Toast.makeText(this, "USB permission denied", Toast.LENGTH_LONG).show()
+                updateUiButtons()
+            }
+        }
+
+        lifecycleScope.launch {
+            client.audioLevels.collectLatest { levels ->
+                updateMetersUi(
+                    levels.leftRmsDb,
+                    levels.leftPeakDb,
+                    levels.rightRmsDb,
+                    levels.rightPeakDb,
+                )
+            }
+        }
+
+        lifecycleScope.launch {
+            client.telemetry.collectLatest { stats ->
+                val state = client.sessionState.value
+                val info = (state as? Uac2SessionState.Streaming)?.streamInfo
+                if (info != null) {
+                    updateTelemetryUi(stats, info, client.measuredFramesPerSec.value)
+                    updateMonitorTelemetryUi(stats)
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            client.hardwareMixer.collectLatest { mixer ->
+                lastMixerInfo = mixer
+                renderHardwareMixer(mixer)
+            }
+        }
+
+        lifecycleScope.launch {
+            client.monitorThruActive.collectLatest { active ->
+                if (binding.swMonitorThru.isChecked != active) {
+                    suppressMonitorThruCallback = true
+                    binding.swMonitorThru.isChecked = active
+                    suppressMonitorThruCallback = false
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            client.recordingStatus.collectLatest { rec ->
+                if (rec.lastCompletedFile != null) {
+                    lastWavFile = rec.lastCompletedFile
+                }
+                if (rec.lastSummary.isNotBlank()) {
+                    binding.tvWavStatus.text = rec.lastSummary
+                }
+                binding.btnRecordWav.text = if (rec.active) {
+                    String.format(Locale.US, "Stop Rec (%.1fs)", rec.elapsedSeconds)
+                } else {
+                    getString(R.string.record_10s_wav)
+                }
+                updateUiButtons()
+            }
+        }
+
+        lifecycleScope.launch {
+            client.playbackStatus.collectLatest { pb ->
+                when {
+                    pb.active && pb.kind == TonexUac2Client.PlaybackKind.RECORDED_WAV -> {
+                        binding.tvWavStatus.text =
+                            "Playing → TONEX Plug: ${pb.label}" + if (pb.looping) " [LOOP]" else ""
+                    }
+                    pb.active -> {
+                        binding.tvBackingTrackStatus.text =
+                            "Playing → TONEX Plug: ${pb.label}" + if (pb.looping) " [LOOP]" else ""
+                    }
+                    stagedBackingTrack != null -> {
+                        binding.tvBackingTrackStatus.text =
+                            "Loaded track: ${stagedBackingTrack!!.displayName} (ready to jam)"
+                    }
+                }
+                updateUiButtons()
             }
         }
     }
@@ -261,507 +446,553 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         )
     }
 
-    private fun isCaptureActive(): Boolean = captureStarting || captureJob?.isActive == true
+    private fun selectPreferredDevice(preferred: UsbDevice) {
+        val match = client.attachedDevices.value.firstOrNull { it.deviceId == preferred.deviceId }
+        if (match != null) {
+            selectedDevice = match
+            updateUiButtons()
+        }
+    }
 
-    private fun isCaptureBusy(): Boolean =
-        captureStarting || captureStopping || (captureJob?.isCompleted == false)
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
-    private fun isWavPlaying(): Boolean =
-        playbackMode == PlaybackMode.USB_WAV ||
-            playbackMode == PlaybackMode.SPEAKER_MEDIA_PLAYER ||
-            playbackMode == PlaybackMode.SPEAKER_AUDIO_TRACK
+    private fun toggleFullDuplexFlow() {
+        if (probeInProgress) return
+        val cur = client.sessionState.value
+        if (cur is Uac2SessionState.Streaming || cur is Uac2SessionState.Starting || cur is Uac2SessionState.PermissionPending) {
+            lifecycleScope.launch {
+                client.stop("Stopped by user.")
+            }
+            return
+        }
 
-    private fun refreshDevices(preferred: UsbDevice? = null) {
-        val devices = usbManager.listDevices(includeNonAudio = false)
-        selectedDevice = preferred?.let { pref ->
-            devices.firstOrNull { it.deviceId == pref.deviceId }
-        } ?: devices.firstOrNull()
+        val target = selectedDevice ?: client.refreshDevices().firstOrNull() ?: return
+        ensureNotificationPermissionIfNeeded()
+        stopSpeakerPlayback()
+        lifecycleScope.launch {
+            client.startFullDuplex(
+                device = target,
+                config = Uac2CaptureConfig(
+                    requestedSampleRateHz = 44100,
+                    numUrbs = 12,
+                    packetsPerUrb = 0,
+                    ringCapacityFrames = 16384,
+                    enablePlayback = true,
+                    playbackRingCapacityFrames = 16384,
+                ),
+                enableForegroundService = true,
+            )
+        }
+    }
 
-        if (devices.isEmpty()) {
-            binding.tvDeviceStatus.text = getString(R.string.no_device)
-        } else {
-            binding.tvDeviceStatus.text = devices.joinToString("\n\n") { d ->
-                val marker = if (d.deviceId == selectedDevice?.deviceId) "> " else "  "
-                buildString {
-                    append(marker).append(d.displayName)
-                    append("\n  path=${d.deviceName} ifaces=${d.uniqueInterfaceCount} (${d.altInterfaceCount} alts) uac2=${d.hasUac2Interface}")
-                    append("\n  permission=${if (d.hasPermission) "GRANTED" else "NOT GRANTED"}")
+    private fun toggleWavRecording() {
+        val state = client.sessionState.value as? Uac2SessionState.Streaming ?: return
+        lifecycleScope.launch {
+            if (client.recordingStatus.value.active) {
+                client.stopRecording()
+            } else {
+                val dir = File(filesDir, "recordings").apply { mkdirs() }
+                pruneOldFiles(dir, keepCount = 9)
+                val fmt = if (binding.swWav24Bit.isChecked) WavFormat.PCM_24 else WavFormat.PCM_16
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+                val outFile = File(dir, "tonex-uac2-${state.streamInfo.sampleRateHz}hz-${fmt.bitsPerSample}b-$stamp.wav")
+                binding.tvWavStatus.text = "Recording stereo ${fmt.bitsPerSample}-bit PCM WAV..."
+                client.startRecording(outFile, fmt, maxDurationSeconds = null)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Cross-Clock Monitor (ASRC + Pure NDK AAudio)
+    // -------------------------------------------------------------------------
+
+    private fun refreshMonitorOutputs() {
+        val prevId = selectedMonitorOutput.deviceId
+        monitorOutputs = AudioOutputDeviceHelper.listMonitorOutputs(this)
+        val adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            monitorOutputs,
+        )
+        binding.spMonitorOutput.adapter = adapter
+        val idx = monitorOutputs.indexOfFirst { it.deviceId == prevId }.takeIf { it >= 0 } ?: 0
+        selectedMonitorOutput = monitorOutputs[idx]
+        binding.spMonitorOutput.setSelection(idx, false)
+        // If previously active monitor device vanished while streaming, turn monitor off cleanly.
+        if (selectedMonitorOutput.deviceId != appliedMonitorDeviceId &&
+            client.sessionState.value is Uac2SessionState.Streaming
+        ) {
+            applyMonitorSelectionIfStreaming(force = false)
+        }
+    }
+
+    private fun applyMonitorSelectionIfStreaming(force: Boolean) {
+        if (client.sessionState.value !is Uac2SessionState.Streaming) return
+        val target = selectedMonitorOutput
+        if (!force && target.deviceId == appliedMonitorDeviceId) return
+        val gain = binding.sbMonitorGain.progress / 100.0f
+        monitorSwitchInFlight = true
+        if (!target.isOff) {
+            binding.tvMonitorStatus.text = "Monitor: Starting (${target.label})..."
+        }
+        lifecycleScope.launch {
+            val ok = client.setMonitorOutput(target.deviceId, gain)
+            if (isDestroyed || isFinishing) return@launch
+            monitorSwitchInFlight = false
+            if (ok) {
+                appliedMonitorDeviceId = target.deviceId
+                if (target.isOff) {
+                    binding.tvMonitorStatus.text = "Monitor: OFF"
+                }
+            } else {
+                appliedMonitorDeviceId = MonitorOutputDevice.OFF_DEVICE_ID
+                if (!target.isOff) {
+                    binding.tvMonitorStatus.text = "Monitor failed to open ${target.label}"
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Could not start AAudio monitor on ${target.label}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
             }
         }
-        updateCaptureButtons()
     }
 
-    private fun updateCaptureButtons() {
-        val capturing = isCaptureActive()
-        val busy = isCaptureBusy()
+    private fun updateMonitorTelemetryUi(stats: Uac2CaptureStats) {
+        if (monitorSwitchInFlight) return
+        if (stats.monitorActive) {
+            binding.tvMonitorStatus.text = String.format(
+                Locale.US,
+                "Monitor: ON (%s) • %d Hz • Underruns: %d • Est Latency: %.1f ms",
+                selectedMonitorOutput.label,
+                stats.monitorSampleRateHz,
+                stats.monitorUnderruns,
+                stats.monitorLatencyMs,
+            )
+        } else if (selectedMonitorOutput.isOff) {
+            binding.tvMonitorStatus.text = "Monitor: OFF"
+        } else {
+            binding.tvMonitorStatus.text = "Monitor: OFF / disconnected (${selectedMonitorOutput.label})"
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardware Mixer UI (FU 2 Capture & FU 5 Playback)
+    // -------------------------------------------------------------------------
+
+    private fun renderHardwareMixer(mixer: Uac2HardwareMixerInfo?) {
+        suppressMixerCallbacks = true
+        try {
+            if (mixer == null || (!mixer.capture.available && !mixer.playback.available)) {
+                binding.tvMixerStatus.text = getString(R.string.mixer_idle)
+                binding.sbCaptureVolume.isEnabled = false
+                binding.swCaptureMute.isEnabled = false
+                binding.sbPlaybackVolume.isEnabled = false
+                binding.swPlaybackMute.isEnabled = false
+                binding.tvCaptureVolLabel.text = "Capture (FU 2): -- dB"
+                binding.tvPlaybackVolLabel.text = "Playback (FU 5): -- dB"
+                return
+            }
+
+            binding.tvMixerStatus.text = buildString {
+                val capMode = if (mixer.capture.softwareFallback) "SW DSP" else "HW FU ${mixer.capture.featureUnitId}"
+                val pbMode = if (mixer.playback.softwareFallback) "SW DSP" else "HW FU ${mixer.playback.featureUnitId}"
+                append("Capture ($capMode): ")
+                append(if (mixer.capture.hasValidRange) "[${fmtDb(mixer.capture.minDb)}..${fmtDb(mixer.capture.maxDb)} dB, step ${fmtDb(mixer.capture.resDb)}]" else "fixed")
+                append(" | Playback ($pbMode): ")
+                append(if (mixer.playback.hasValidRange) "[${fmtDb(mixer.playback.minDb)}..${fmtDb(mixer.playback.maxDb)} dB, step ${fmtDb(mixer.playback.resDb)}]" else "fixed")
+            }
+
+            bindMixerChannel(
+                title = "Capture",
+                ch = mixer.capture,
+                label = binding.tvCaptureVolLabel,
+                seekBar = binding.sbCaptureVolume,
+                muteSwitch = binding.swCaptureMute,
+                isDragging = isDraggingCaptureVol,
+            )
+            bindMixerChannel(
+                title = "Playback",
+                ch = mixer.playback,
+                label = binding.tvPlaybackVolLabel,
+                seekBar = binding.sbPlaybackVolume,
+                muteSwitch = binding.swPlaybackMute,
+                isDragging = isDraggingPlaybackVol,
+            )
+        } finally {
+            suppressMixerCallbacks = false
+        }
+    }
+
+    private fun bindMixerChannel(
+        title: String,
+        ch: Uac2MixerChannelInfo,
+        label: android.widget.TextView,
+        seekBar: SeekBar,
+        muteSwitch: com.google.android.material.materialswitch.MaterialSwitch,
+        isDragging: Boolean,
+    ) {
+        seekBar.isEnabled = ch.hasValidRange
+        if (!isDragging) {
+            label.text = formatMixerLabel(title, ch, ch.currentDb)
+            if (ch.hasValidRange) {
+                seekBar.progress = dbToProgress(ch.currentDb, ch)
+            }
+        }
+        muteSwitch.isEnabled = ch.available && ch.muteWritable
+        muteSwitch.isChecked = ch.muted
+    }
+
+    private fun dbToProgress(db: Float, ch: Uac2MixerChannelInfo): Int {
+        if (!ch.hasValidRange) return 1000
+        val norm = ((db - ch.minDb) / (ch.maxDb - ch.minDb)).coerceIn(0.0f, 1.0f)
+        return (norm * 1000.0f).roundToInt()
+    }
+
+    private fun progressToDb(progress: Int, ch: Uac2MixerChannelInfo): Float {
+        if (!ch.hasValidRange) return 0.0f
+        val norm = (progress.coerceIn(0, 1000)) / 1000.0f
+        val raw = ch.minDb + norm * (ch.maxDb - ch.minDb)
+        return ch.clampVolumeDb(raw)
+    }
+
+    private fun formatMixerLabel(title: String, ch: Uac2MixerChannelInfo, db: Float): String {
+        val tag = when {
+            ch.softwareFallback -> "SW DSP"
+            ch.featureUnitId > 0 -> "FU ${ch.featureUnitId}"
+            else -> "FU -"
+        }
+        return "$title ($tag): ${fmtDb(db)} dB" + if (ch.muted) " [MUTED]" else ""
+    }
+
+    private fun fmtDb(db: Float): String = String.format(Locale.US, "%.1f", db)
+
+    // -------------------------------------------------------------------------
+    // Backing Track SAF Picker & Zero-Unplug Playback
+    // -------------------------------------------------------------------------
+
+    private fun onBackingTrackPicked(uri: Uri) {
+        binding.tvBackingTrackStatus.text = "Loading selected backing track..."
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { BackingTrackLoader.stageFromUri(this@MainActivity, uri) }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            result.onSuccess { staged ->
+                stagedBackingTrack = staged
+                val probeLabel = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val rate = (client.sessionState.value as? Uac2SessionState.Streaming)?.streamInfo?.sampleRateHz ?: 44100
+                        BackingTrackLoader.openSource(staged.file, rate, 2, staged.displayName).use { it.formatLabel }
+                    }.getOrElse { "Audio file" }
+                }
+                binding.tvBackingTrackStatus.text = "Loaded: ${staged.displayName} ($probeLabel)"
+                updateUiButtons()
+            }.onFailure { err ->
+                binding.tvBackingTrackStatus.text = "Failed to load backing track: ${err.message}"
+                Toast.makeText(this@MainActivity, "Load failed: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun toggleBackingTrackPlayback() {
+        val pb = client.playbackStatus.value
+        if (pb.active && pb.kind == TonexUac2Client.PlaybackKind.BACKING_TRACK) {
+            lifecycleScope.launch { client.stopPlayback() }
+            return
+        }
+        val staged = stagedBackingTrack ?: return
+        stopSpeakerPlayback()
+        lifecycleScope.launch {
+            val res = client.playBackingTrack(
+                file = staged.file,
+                displayName = staged.displayName,
+                loop = loopPlaybackEnabled,
+            )
+            res.onFailure { err ->
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(this@MainActivity, "Track playback failed: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun toggleLastWavPlayback() {
+        if (isSpeakerPlaybackActive()) {
+            stopSpeakerPlayback()
+            updateUiButtons()
+            return
+        }
+        val pb = client.playbackStatus.value
+        if (pb.active && pb.kind == TonexUac2Client.PlaybackKind.RECORDED_WAV) {
+            lifecycleScope.launch { client.stopPlayback() }
+            return
+        }
+        val wavFile = lastWavFile?.takeIf { it.exists() && it.length() > 44L } ?: return
+        val streaming = client.sessionState.value as? Uac2SessionState.Streaming
+        val canUsbOut = streaming != null && streaming.streamInfo.playbackEnabled
+
+        if (canUsbOut && !binding.swPhoneSpeaker.isChecked) {
+            lifecycleScope.launch {
+                val res = client.playWavToUsb(wavFile, loop = loopPlaybackEnabled)
+                res.onFailure { err ->
+                    if (!isDestroyed && !isFinishing) {
+                        Toast.makeText(this@MainActivity, "USB WAV playback failed: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        } else {
+            startPhoneSpeakerWavPlayback(wavFile)
+        }
+    }
+
+    private fun toggleTestTone() {
+        val pb = client.playbackStatus.value
+        if (pb.active && pb.kind == TonexUac2Client.PlaybackKind.TEST_TONE) {
+            lifecycleScope.launch { client.stopPlayback() }
+            return
+        }
+        stopSpeakerPlayback()
+        lifecycleScope.launch {
+            val res = client.startTestTone(frequencyHz = 440.0, amplitude = 0.25f)
+            res.onFailure { err ->
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(this@MainActivity, "Tone failed: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phone Speaker WAV Fallback (No USB Unplugging)
+    // -------------------------------------------------------------------------
+
+    private fun isSpeakerPlaybackActive(): Boolean =
+        speakerMediaPlayer != null || speakerPlaybackJob?.isActive == true
+
+    private fun findBuiltInSpeaker(): AudioDeviceInfo? {
+        val audioManager = getSystemService(AudioManager::class.java) ?: return null
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+    }
+
+    private fun startPhoneSpeakerWavPlayback(wavFile: File) {
+        stopSpeakerPlayback()
+        val speaker = findBuiltInSpeaker()
+        val wavBits = runCatching { WavFileReader(wavFile).use { it.bitsPerSample } }.getOrDefault(16)
+        val canRouteMediaPlayer = speaker == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+        if (wavBits == 16 && canRouteMediaPlayer) {
+            if (tryStartSpeakerMediaPlayer(wavFile, speaker)) {
+                updateUiButtons()
+                return
+            }
+        }
+
+        binding.tvWavStatus.text = "Playing ${wavFile.name} → Phone Speaker (AudioTrack)..."
+        speakerPlaybackJob = lifecycleScope.launch {
+            try {
+                streamWavToSpeakerTrack(wavFile, speaker)
+            } catch (_: CancellationException) {
+                // Normal stop
+            } catch (t: Throwable) {
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(this@MainActivity, "Speaker playback failed: ${t.message}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (!isDestroyed && !isFinishing) {
+                        updateUiButtons()
+                    }
+                }
+            }
+        }
+        updateUiButtons()
+    }
+
+    private fun tryStartSpeakerMediaPlayer(wavFile: File, speaker: AudioDeviceInfo?): Boolean {
+        var player: MediaPlayer? = null
+        return try {
+            player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setDataSource(wavFile.absolutePath)
+                isLooping = binding.swLoopWav.isChecked
+                if (speaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    setPreferredDevice(speaker)
+                }
+                setOnCompletionListener { mp ->
+                    runOnUiThread {
+                        if (speakerMediaPlayer === mp) {
+                            stopSpeakerPlayback()
+                            if (!isDestroyed && !isFinishing) {
+                                binding.tvWavStatus.text = "Finished playing ${wavFile.name} → Phone Speaker."
+                                updateUiButtons()
+                            }
+                        }
+                    }
+                }
+                prepare()
+                if (speaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    setPreferredDevice(speaker)
+                }
+                start()
+            }
+            speakerMediaPlayer = player
+            binding.tvWavStatus.text = "Playing ${wavFile.name} → Phone Speaker..."
+            true
+        } catch (t: Throwable) {
+            runCatching { player?.release() }
+            false
+        }
+    }
+
+    private suspend fun streamWavToSpeakerTrack(
+        wavFile: File,
+        speaker: AudioDeviceInfo?,
+    ) = withContext(Dispatchers.IO) {
+        WavFileReader(wavFile).use { reader ->
+            val outChannels = if (reader.channels <= 1) 1 else 2
+            val frameBytes = outChannels * 4
+            val mask = if (outChannels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+            val minBuf = AudioTrack.getMinBufferSize(reader.sampleRateHz, mask, AudioFormat.ENCODING_PCM_FLOAT)
+                .coerceAtLeast(4096)
+            val bufBytes = ((minBuf * 2 + frameBytes - 1) / frameBytes) * frameBytes
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(reader.sampleRateHz)
+                        .setChannelMask(mask)
+                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                        .build()
+                )
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(bufBytes)
+                .build()
+
+            try {
+                if (speaker != null) track.preferredDevice = speaker
+                track.play()
+                val buf = FloatArray(512 * outChannels)
+                while (isActive) {
+                    val got = reader.readFloatInterleaved(buf, 512, outChannels)
+                    if (got <= 0) {
+                        if (loopPlaybackEnabled && reader.totalFrames > 0L) {
+                            reader.rewind()
+                            continue
+                        }
+                        break
+                    }
+                    val total = got * outChannels
+                    var written = 0
+                    while (written < total && isActive) {
+                        val n = track.write(buf, written, total - written, AudioTrack.WRITE_BLOCKING)
+                        if (n <= 0) break
+                        written += n
+                    }
+                }
+            } finally {
+                runCatching { track.pause() }
+                runCatching { track.flush() }
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+        }
+    }
+
+    private fun stopSpeakerPlayback() {
+        speakerPlaybackJob?.cancel()
+        speakerPlaybackJob = null
+        val mp = speakerMediaPlayer
+        speakerMediaPlayer = null
+        if (mp != null) {
+            runCatching { if (mp.isPlaying) mp.stop() }
+            runCatching { mp.release() }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Meters, Telemetry, Probe & Share Helpers
+    // -------------------------------------------------------------------------
+
+    private fun updateUiButtons() {
+        val state = client.sessionState.value
+        val streaming = state as? Uac2SessionState.Streaming
+        val busy = state is Uac2SessionState.Starting || state is Uac2SessionState.PermissionPending
+        val isStreaming = streaming != null
+        val hasFullDuplexOut = streaming?.streamInfo?.playbackEnabled == true
         val hasDevice = selectedDevice != null
-        val session = activeSession
-        val hasFullDuplexOut = session != null && session.isPlaybackEnabled && !captureStarting && !captureStopping
+        val pb = client.playbackStatus.value
 
-        binding.btnProbe.isEnabled = hasDevice && !busy && !probeInProgress
-        binding.btnToggleCapture.isEnabled = !probeInProgress && !captureStopping && (capturing || hasDevice)
-        binding.btnToggleCapture.text = when {
-            captureStopping -> getString(R.string.stop_capture)
-            capturing -> getString(R.string.stop_capture)
-            else -> getString(R.string.start_capture)
+        binding.btnProbe.isEnabled = hasDevice && !isStreaming && !busy && !probeInProgress
+        binding.btnToggleCapture.isEnabled = !probeInProgress && (isStreaming || busy || hasDevice)
+        binding.btnToggleCapture.text = if (isStreaming || busy) {
+            getString(R.string.stop_capture)
+        } else {
+            getString(R.string.start_capture)
         }
 
-        binding.btnRecordWav.isEnabled = session != null && !captureStarting && !captureStopping
-        if (!recordingRequested.get()) {
-            binding.btnRecordWav.text = getString(R.string.record_10s_wav)
+        binding.btnRecordWav.isEnabled = isStreaming
+        binding.swMonitorThru.isEnabled = hasFullDuplexOut
+        if (!hasFullDuplexOut && binding.swMonitorThru.isChecked) {
+            suppressMonitorThruCallback = true
+            binding.swMonitorThru.isChecked = false
+            suppressMonitorThruCallback = false
         }
 
-        binding.btnTestTone.isEnabled = hasFullDuplexOut || playbackMode == PlaybackMode.USB_TONE
-        binding.btnTestTone.text = if (playbackMode == PlaybackMode.USB_TONE) {
+        val playingBacking = pb.active && pb.kind == TonexUac2Client.PlaybackKind.BACKING_TRACK
+        val playingTone = pb.active && pb.kind == TonexUac2Client.PlaybackKind.TEST_TONE
+        val playingRecordedWavUsb = pb.active && pb.kind == TonexUac2Client.PlaybackKind.RECORDED_WAV
+
+        val hasBacking = stagedBackingTrack != null
+        binding.btnPlayBackingTrack.isEnabled = hasFullDuplexOut && (hasBacking || playingBacking)
+        binding.btnPlayBackingTrack.text = if (playingBacking) {
+            getString(R.string.stop_backing_track)
+        } else {
+            getString(R.string.play_backing_track)
+        }
+
+        binding.btnTestTone.isEnabled = hasFullDuplexOut || playingTone
+        binding.btnTestTone.text = if (playingTone) {
             getString(R.string.stop_tone)
         } else {
             getString(R.string.start_tone)
         }
 
-        binding.swMonitorThru.isEnabled = hasFullDuplexOut
-        if (!hasFullDuplexOut && binding.swMonitorThru.isChecked) {
-            binding.swMonitorThru.isChecked = false
-            monitorThruEnabled.set(false)
-        }
-
         val hasWav = lastWavFile?.exists() == true && (lastWavFile?.length() ?: 0L) > 44L
-        binding.btnPlayWav.isEnabled = hasWav || isWavPlaying()
-        binding.btnShareWav.isEnabled = hasWav
-        binding.btnPlayWav.text = if (isWavPlaying()) {
+        val playingWav = isSpeakerPlaybackActive() || playingRecordedWavUsb
+        binding.btnPlayWav.isEnabled = hasWav || playingWav
+        binding.btnPlayWav.text = if (playingWav) {
             getString(R.string.stop_playback)
         } else {
             getString(R.string.play_last_wav)
         }
+        binding.btnShareWav.isEnabled = hasWav
     }
-
-    // -------------------------------------------------------------------------
-    // Milestone 2: Full-Duplex UAC2 Capture + Playback, Metering & WAV Recorder
-    // -------------------------------------------------------------------------
-
-    private fun toggleCaptureFlow() {
-        if (probeInProgress || captureStopping) return
-        if (isCaptureActive()) {
-            stopCapture("Full-duplex session stopped.")
-            return
-        }
-
-        val target = selectedDevice ?: run {
-            refreshDevices()
-            selectedDevice
-        } ?: return
-
-        if (!usbManager.hasPermission(target.usbDevice)) {
-            pendingAction = PendingPermissionAction.CAPTURE
-            binding.tvCaptureFormat.text = "Requesting Android USB permission for ${target.displayName}..."
-            usbManager.requestPermission(target.usbDevice)
-            return
-        }
-        startCapture(target)
-    }
-
-    private fun startCapture(target: Uac2DeviceInfo) {
-        if (probeInProgress || isCaptureActive()) return
-
-        val previousJob = captureJob?.takeUnless { it.isCompleted }
-        stopAllPlayback()
-        monitorThruEnabled.set(false)
-        if (binding.swMonitorThru.isChecked) {
-            binding.swMonitorThru.isChecked = false
-        }
-        captureStarting = true
-        captureStopping = false
-        capturingDeviceId = target.deviceId
-        recordingRequested.set(false)
-        binding.tvCaptureFormat.text = "Starting native UAC2 full-duplex stream on ${target.displayName}..."
-        resetMetersUi()
-        updateCaptureButtons()
-
-        var launchedJob: Job? = null
-        launchedJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                // Ensure any previous session's stop() & UsbDeviceConnection.close() has fully
-                // finished before opening a new connection (e.g. rapid hot-unplug + replug).
-                previousJob?.join()
-
-                val openResult = try {
-                    usbManager.openCaptureSession(
-                        device = target.usbDevice,
-                        config = Uac2CaptureConfig(
-                            requestedSampleRateHz = 44100,
-                            numUrbs = 12,
-                            packetsPerUrb = 0, // auto: 32 microframes on HS/SS (4 ms/URB, 48 ms pipeline)
-                            ringCapacityFrames = 16384, // ~371 ms @ 44.1 kHz
-                            enablePlayback = true,
-                            playbackRingCapacityFrames = 16384,
-                        ),
-                    )
-                } finally {
-                    if (captureJob === launchedJob) {
-                        captureStarting = false
-                        if (!isDestroyed && !isFinishing) {
-                            updateCaptureButtons()
-                        }
-                    }
-                }
-
-                val session = openResult.getOrElse { err ->
-                    Log.e(TAG, "Failed to start full-duplex session", err)
-                    if (!isDestroyed && !isFinishing && captureJob === launchedJob) {
-                        binding.tvCaptureFormat.text = "Start failed: ${err.message}"
-                        Toast.makeText(this@MainActivity, "Start failed: ${err.message}", Toast.LENGTH_LONG).show()
-                        updateCaptureButtons()
-                    }
-                    return@launch
-                }
-
-                activeSession = session
-                val info = session.streamInfo
-                Log.i(TAG, "UAC2 session opened: ${info.formatSummary()}")
-                if (!isDestroyed && !isFinishing && captureJob === launchedJob) {
-                    val modeTag = if (info.playbackEnabled) "FULL-DUPLEX" else "CAPTURE-ONLY"
-                    binding.tvCaptureFormat.text =
-                        "$modeTag: ${info.formatSummary()}" +
-                            if (info.hasClockValid) " | clockValid=${info.clockValid}" else ""
-                    updateCaptureButtons()
-                }
-
-                var disconnectReason: String? = null
-                try {
-                    disconnectReason = runCaptureConsumerLoop(session)
-                } finally {
-                    withContext(NonCancellable) {
-                        recordingRequested.set(false)
-                        monitorThruEnabled.set(false)
-                        val cancelledUsbPlayback = withContext(Dispatchers.Main) {
-                            if (playbackMode == PlaybackMode.USB_WAV || playbackMode == PlaybackMode.USB_TONE) {
-                                val prev = stopAllPlaybackInternal()
-                                if (!isDestroyed && !isFinishing) {
-                                    updateCaptureButtons()
-                                }
-                                prev
-                            } else {
-                                null
-                            }
-                        }
-                        cancelledUsbPlayback?.join()
-                        withContext(Dispatchers.IO) {
-                            session.stop()
-                        }
-                        if (activeSession === session) {
-                            activeSession = null
-                        }
-                        withContext(Dispatchers.Main) {
-                            if (!isDestroyed && !isFinishing && captureJob === launchedJob) {
-                                if (disconnectReason != null) {
-                                    binding.tvCaptureFormat.text = disconnectReason
-                                    Toast.makeText(this@MainActivity, disconnectReason, Toast.LENGTH_SHORT).show()
-                                } else if (!binding.tvCaptureFormat.text.startsWith("Full-duplex session stopped") &&
-                                    !binding.tvCaptureFormat.text.startsWith("USB device")
-                                ) {
-                                    binding.tvCaptureFormat.text = getString(R.string.capture_idle)
-                                }
-                                resetMetersUi()
-                            }
-                        }
-                    }
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (captureJob === launchedJob) {
-                        captureStarting = false
-                        captureStopping = false
-                        capturingDeviceId = null
-                        if (!isDestroyed && !isFinishing) {
-                            updateCaptureButtons()
-                        }
-                    }
-                }
-            }
-        }
-        captureJob = launchedJob
-        launchedJob.start()
-    }
-
-    private fun stopCapture(statusMessage: String) {
-        recordingRequested.set(false)
-        monitorThruEnabled.set(false)
-        if (playbackMode == PlaybackMode.USB_WAV || playbackMode == PlaybackMode.USB_TONE) {
-            stopAllPlayback()
-        }
-        binding.tvCaptureFormat.text = statusMessage
-        val job = captureJob
-        if (job != null && !job.isCompleted) {
-            captureStopping = true
-            updateCaptureButtons()
-            job.cancel()
-        }
-    }
-
-    private fun toggleWavRecording() {
-        if (activeSession == null || captureStopping) return
-        if (recordingRequested.get()) {
-            recordingRequested.set(false)
-            binding.btnRecordWav.text = getString(R.string.record_10s_wav)
-        } else {
-            val bitsLabel = if (record24BitEnabled.get()) "24-bit" else "16-bit"
-            recordingRequested.set(true)
-            binding.btnRecordWav.text = getString(R.string.stop_recording)
-            binding.tvWavStatus.text = "Recording 10.0s stereo $bitsLabel PCM WAV..."
-        }
-    }
-
-    /**
-     * Pulls decoded float32 frames from the native capture SPSC ring buffer on [Dispatchers.IO]
-     * at ~50 Hz, computes stereo L/R RMS & Peak levels, optionally feeds Monitor Thru into the
-     * playback ring, writes optional 10-second WAV recording (16-bit or 24-bit), and updates UI.
-     */
-    private suspend fun runCaptureConsumerLoop(session: Uac2CaptureSession): String? =
-        withContext(Dispatchers.IO) {
-            val info = session.streamInfo
-            val channels = max(1, info.channels)
-            val pbChannels = max(1, info.playbackChannels.takeIf { it > 0 } ?: channels)
-            val sampleRateHz = max(8000, info.sampleRateHz)
-            val pollMaxFrames = (sampleRateHz / 25).coerceIn(1024, 4096)
-            val sampleBuf = FloatArray(pollMaxFrames * channels)
-            val monitorBuf = FloatArray(pollMaxFrames * pbChannels)
-            val monitorPrefillSilence = FloatArray(MONITOR_THRU_PREFILL_FRAMES * pbChannels)
-            val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
-            val meterAcc = AudioLevelMeter.StereoAccumulator()
-
-            var monitorThruPrimed = false
-            var wavWriter: WavFileWriter? = null
-            var activeWavFormat = WavFormat.PCM_16
-            val targetRecordFrames = sampleRateHz.toLong() * WAV_RECORD_SECONDS.toLong()
-
-            // Rolling ~500 ms window for smooth frames/sec throughput measurement
-            var rateWindowStartNs = SystemClock.elapsedRealtimeNanos()
-            var rateWindowStartFrames = 0L
-            var measuredFramesPerSec = 0.0
-
-            // Smoothed peak-hold (decays gently over UI ticks)
-            var peakHoldLeftDb = StereoAudioLevels.MIN_DB
-            var peakHoldRightDb = StereoAudioLevels.MIN_DB
-
-            var stopReason: String? = null
-
-            suspend fun finalizeWavWriter(
-                writer: WavFileWriter,
-                format: WavFormat,
-                autoCompleted: Boolean,
-                writeError: Throwable? = null,
-            ) {
-                val outFile = writer.file
-                val frames = writer.framesWritten
-                val closeError = runCatching { writer.close() }.exceptionOrNull()
-                val firstError = writeError ?: closeError
-                if (firstError != null) {
-                    Log.e(TAG, "Failed to finalize WAV file ${outFile.name}", firstError)
-                    if (frames == 0L) {
-                        runCatching { outFile.delete() }
-                    }
-                    withContext(Dispatchers.Main) {
-                        if (!isDestroyed && !isFinishing) {
-                            binding.tvWavStatus.text = "WAV save failed: ${firstError.message}"
-                            binding.btnRecordWav.text = getString(R.string.record_10s_wav)
-                            updateCaptureButtons()
-                        }
-                    }
-                    return
-                }
-
-                val durSec = frames.toDouble() / sampleRateHz.toDouble()
-                val sizeKb = outFile.length() / 1024.0
-                val summary = String.format(
-                    Locale.US,
-                    "Saved %s (%.2fs, %d Hz, %d-bit, %.1f KB)%s",
-                    outFile.name,
-                    durSec,
-                    sampleRateHz,
-                    format.bitsPerSample,
-                    sizeKb,
-                    if (autoCompleted) " [10s complete]" else "",
-                )
-                Log.i(TAG, summary)
-                withContext(Dispatchers.Main) {
-                    if (!isDestroyed && !isFinishing) {
-                        lastWavFile = outFile
-                        binding.tvWavStatus.text = summary
-                        binding.btnRecordWav.text = getString(R.string.record_10s_wav)
-                        updateCaptureButtons()
-                    }
-                }
-            }
-
-            try {
-                while (isActive && session.isOpen) {
-                    if (!monitorThruEnabled.get()) {
-                        monitorThruPrimed = false
-                    }
-
-                    // Start a new WAV recording if user tapped Record
-                    if (recordingRequested.get() && wavWriter == null) {
-                        val dir = File(filesDir, "recordings").apply { mkdirs() }
-                        pruneOldFiles(dir, keepCount = 9, protectedFile = currentlyPlayingWavFile)
-                        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
-                        val fmt = if (record24BitEnabled.get()) WavFormat.PCM_24 else WavFormat.PCM_16
-                        val wavFile = File(dir, "tonex-uac2-${sampleRateHz}hz-${fmt.bitsPerSample}b-$stamp.wav")
-                        activeWavFormat = fmt
-                        wavWriter = runCatching {
-                            WavFileWriter(wavFile, sampleRateHz, channels, fmt)
-                        }.onFailure { err ->
-                            Log.e(TAG, "Failed to open WavFileWriter", err)
-                            recordingRequested.set(false)
-                            withContext(Dispatchers.Main) {
-                                if (!isDestroyed && !isFinishing) {
-                                    binding.tvWavStatus.text = "WAV open failed: ${err.message}"
-                                    updateCaptureButtons()
-                                }
-                            }
-                        }.getOrNull()
-                    }
-
-                    // Drain available audio chunks from the lock-free capture SPSC ring buffer
-                    meterAcc.reset()
-
-                    for (batch in 0 until 4) {
-                        val got = session.readSamples(sampleBuf, pollMaxFrames)
-                        if (got <= 0) break
-
-                        meterAcc.addInterleaved(sampleBuf, got, channels)
-
-                        // Optional Monitor Thru (Capture -> TONEX Plug Headphones @ -6 dB gain)
-                        if (monitorThruEnabled.get() && session.isPlaybackEnabled) {
-                            if (!monitorThruPrimed) {
-                                // Pre-prime playback ring with ~35 ms silence cushion so 18 ms
-                                // Kotlin polling jitter never underruns the crystal-locked ISO OUT ring.
-                                session.writePlaybackSamples(
-                                    monitorPrefillSilence,
-                                    MONITOR_THRU_PREFILL_FRAMES,
-                                )
-                                monitorThruPrimed = true
-                            }
-                            if (channels == pbChannels) {
-                                val count = got * channels
-                                for (i in 0 until count) {
-                                    monitorBuf[i] = sampleBuf[i] * MONITOR_THRU_GAIN
-                                }
-                            } else {
-                                for (f in 0 until got) {
-                                    for (c in 0 until pbChannels) {
-                                        val srcCh = if (c < channels) c else (channels - 1)
-                                        monitorBuf[f * pbChannels + c] =
-                                            sampleBuf[f * channels + srcCh] * MONITOR_THRU_GAIN
-                                    }
-                                }
-                            }
-                            session.writePlaybackSamples(monitorBuf, got)
-                        }
-
-                        // Write to active WAV file if recording
-                        val writer = wavWriter
-                        if (writer != null) {
-                            val remaining = (targetRecordFrames - writer.framesWritten).coerceAtLeast(0L)
-                            val toWrite = min(got.toLong(), remaining).toInt()
-                            var writeErr: Throwable? = null
-                            if (toWrite > 0) {
-                                writeErr = runCatching {
-                                    writer.writeFloatInterleaved(sampleBuf, toWrite)
-                                }.exceptionOrNull()
-                                if (writeErr != null) {
-                                    Log.e(TAG, "WAV write error", writeErr)
-                                    recordingRequested.set(false)
-                                }
-                            }
-                            if (writeErr != null ||
-                                writer.framesWritten >= targetRecordFrames ||
-                                !recordingRequested.get()
-                            ) {
-                                val completed = writeErr == null && writer.framesWritten >= targetRecordFrames
-                                recordingRequested.set(false)
-                                wavWriter = null
-                                finalizeWavWriter(
-                                    writer = writer,
-                                    format = activeWavFormat,
-                                    autoCompleted = completed,
-                                    writeError = writeErr,
-                                )
-                            }
-                        }
-
-                        if (got < pollMaxFrames) break
-                    }
-
-                    // Handle user tapping Stop Rec during silence (when no frames arrived)
-                    val activeWriter = wavWriter
-                    if (activeWriter != null && !recordingRequested.get()) {
-                        wavWriter = null
-                        finalizeWavWriter(activeWriter, activeWavFormat, autoCompleted = false)
-                    }
-
-                    val stats = session.getStats(statsScratch)
-                    val nowNs = SystemClock.elapsedRealtimeNanos()
-                    if (stats != null) {
-                        val dtNs = nowNs - rateWindowStartNs
-                        if (dtNs >= 500_000_000L) {
-                            val df = stats.totalFramesCaptured - rateWindowStartFrames
-                            measuredFramesPerSec = df.toDouble() / (dtNs.toDouble() / 1_000_000_000.0)
-                            rateWindowStartNs = nowNs
-                            rateWindowStartFrames = stats.totalFramesCaptured
-                        }
-                    }
-
-                    val levels = meterAcc.snapshot()
-                    peakHoldLeftDb = max(levels.leftPeakDb, peakHoldLeftDb - PEAK_DECAY_DB_PER_TICK)
-                        .coerceAtLeast(StereoAudioLevels.MIN_DB)
-                    peakHoldRightDb = max(levels.rightPeakDb, peakHoldRightDb - PEAK_DECAY_DB_PER_TICK)
-                        .coerceAtLeast(StereoAudioLevels.MIN_DB)
-
-                    val recWriter = wavWriter
-                    val recSeconds = recWriter?.let { it.framesWritten.toDouble() / sampleRateHz.toDouble() }
-
-                    withContext(Dispatchers.Main) {
-                        if (!isDestroyed && !isFinishing) {
-                            updateMetersUi(levels.leftRmsDb, peakHoldLeftDb, levels.rightRmsDb, peakHoldRightDb)
-                            if (stats != null) {
-                                updateTelemetryUi(stats, info, measuredFramesPerSec)
-                            }
-                            if (recSeconds != null) {
-                                binding.btnRecordWav.text = String.format(
-                                    Locale.US,
-                                    "Stop Rec (%.1fs / %ds)",
-                                    recSeconds,
-                                    WAV_RECORD_SECONDS,
-                                )
-                            }
-                        }
-                    }
-
-                    if (stats != null && (stats.disconnected || !stats.running)) {
-                        stopReason = if (stats.disconnected) {
-                            "USB device disconnected — session stopped cleanly."
-                        } else {
-                            "USB audio stream ended (lastErr=${stats.lastErrorCode})."
-                        }
-                        break
-                    }
-
-                    delay(POLL_INTERVAL_MS)
-                }
-            } finally {
-                val dangling = wavWriter
-                wavWriter = null
-                if (dangling != null) {
-                    withContext(NonCancellable) {
-                        finalizeWavWriter(dangling, activeWavFormat, autoCompleted = false)
-                    }
-                }
-            }
-            stopReason
-        }
 
     private fun dbToMeterProgress(db: Float): Int {
-        // Maps [-60.0 dBFS, 0.0 dBFS] -> [0, 600]
         val clamped = db.coerceIn(-60.0f, 0.0f)
         return ((clamped + 60.0f) * 10.0f).roundToInt().coerceIn(0, 600)
     }
@@ -790,19 +1021,13 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
 
     private fun updateTelemetryUi(
         stats: Uac2CaptureStats,
-        info: com.tonex.uac2.Uac2CaptureStartResult,
-        measuredFramesPerSec: Double,
+        info: Uac2CaptureStartResult,
+        measuredFps: Double,
     ) {
-        val rateStr = if (measuredFramesPerSec > 0.0) {
-            String.format(Locale.US, "%,.0f", measuredFramesPerSec)
-        } else {
-            "--"
-        }
+        val rateStr = if (measuredFps > 0.0) String.format(Locale.US, "%,.0f", measuredFps) else "--"
         val inRingPct = if (info.ringCapacityFrames > 0) {
             (stats.ringAvailableFrames * 100) / info.ringCapacityFrames
-        } else {
-            0
-        }
+        } else 0
         val inLine = String.format(
             Locale.US,
             "IN: %s fps | Frames: %,d | XRUNs: %d | PktErr: %d | Ring: %d%%",
@@ -815,14 +1040,10 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         val outLine = if (stats.playbackEnabled) {
             val outRingPct = if (info.playbackRingCapacityFrames > 0) {
                 (stats.playbackRingAvailable * 100) / info.playbackRingCapacityFrames
-            } else {
-                0
-            }
+            } else 0
             val fbStr = if (stats.feedbackRateHz > 0.0) {
                 String.format(Locale.US, "%,.2f Hz", stats.feedbackRateHz)
-            } else {
-                "-- Hz"
-            }
+            } else "-- Hz"
             String.format(
                 Locale.US,
                 "OUT: %,d f | Underrun: %d | OutRing: %d%% | FB: %s (%d) | URBs: %d",
@@ -846,10 +1067,6 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         binding.tvTelemetry.text = "$inLine\n$outLine"
     }
 
-    // -------------------------------------------------------------------------
-    // Zero-Unplug Playback: Userspace USB ISO OUT (WAV & 440 Hz Tone) + Phone Speaker
-    // -------------------------------------------------------------------------
-
     private fun restoreLatestRecordedWav() {
         val dir = File(filesDir, "recordings")
         val latest = dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") }
@@ -865,540 +1082,10 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         }
     }
 
-    private fun toggleTestTone() {
-        if (playbackMode == PlaybackMode.USB_TONE) {
-            stopAllPlayback()
-            return
-        }
-        val session = activeSession?.takeIf { it.isOpen && it.isPlaybackEnabled } ?: return
-
-        val previousPlayback = stopAllPlaybackInternal()
-        disableMonitorThruForGenerator()
-        playbackMode = PlaybackMode.USB_TONE
-        binding.tvWavStatus.text = "Streaming 440 Hz (-12 dBFS) stereo tone -> TONEX Plug (EP ${session.streamInfo.playbackEndpointAddress})..."
-        updateCaptureButtons()
-
-        var launched: Job? = null
-        launched = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                previousPlayback?.join()
-                streamTestToneToUsb(session)
-            } catch (_: CancellationException) {
-                // Normal user stop
-            } catch (t: Throwable) {
-                Log.e(TAG, "440 Hz test tone error", t)
-                if (!isDestroyed && !isFinishing) {
-                    Toast.makeText(this@MainActivity, "Tone error: ${t.message}", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (playbackJob === launched) {
-                        playbackJob = null
-                        if (playbackMode == PlaybackMode.USB_TONE) {
-                            playbackMode = PlaybackMode.NONE
-                            binding.tvWavStatus.text = "440 Hz tone stopped."
-                        }
-                        if (!isDestroyed && !isFinishing) {
-                            updateCaptureButtons()
-                        }
-                    }
-                }
-            }
-        }
-        playbackJob = launched
-        launched.start()
-    }
-
-    private suspend fun streamTestToneToUsb(session: Uac2CaptureSession) = withContext(Dispatchers.IO) {
-        val sampleRate = max(8000, session.sampleRateHz)
-        val channels = max(1, session.playbackChannels)
-        val chunkFrames = PLAYBACK_CHUNK_FRAMES
-        val buf = FloatArray(chunkFrames * channels)
-        val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
-        val phaseStep = 2.0 * PI * TEST_TONE_FREQ_HZ / sampleRate.toDouble()
-        val fadeInFrames = max(1, sampleRate / 100) // 10 ms smooth ramp-in
-
-        var phase = 0.0
-        var totalGenerated = 0L
-
-        try {
-            while (isActive && session.isOpen) {
-                val stats = session.getStats(statsScratch)
-                if (stats != null && (stats.disconnected || !stats.running)) break
-
-                val queued = stats?.playbackRingAvailable ?: 0
-                if (queued >= PLAYBACK_TARGET_CUSHION_FRAMES) {
-                    delay(PLAYBACK_FEED_POLL_MS)
-                    continue
-                }
-
-                for (f in 0 until chunkFrames) {
-                    val env = if (totalGenerated < fadeInFrames) {
-                        totalGenerated.toFloat() / fadeInFrames.toFloat()
-                    } else {
-                        1.0f
-                    }
-                    val sample = (sin(phase) * TEST_TONE_AMPLITUDE).toFloat() * env
-                    phase += phaseStep
-                    if (phase >= 2.0 * PI) {
-                        phase -= 2.0 * PI
-                    }
-                    val base = f * channels
-                    for (c in 0 until channels) {
-                        buf[base + c] = sample
-                    }
-                    totalGenerated++
-                }
-
-                if (!pushAllFrames(session, buf, chunkFrames)) {
-                    break
-                }
-            }
-        } finally {
-            session.finishPlayback()
-        }
-    }
-
-    private fun toggleWavPlayback() {
-        if (isWavPlaying()) {
-            stopAllPlayback()
-            return
-        }
-        val wavFile = lastWavFile?.takeIf { it.exists() && it.length() > 44L } ?: return
-
-        val session = activeSession?.takeIf { it.isOpen && it.isPlaybackEnabled }
-        val forcePhoneSpeaker = binding.swPhoneSpeaker.isChecked
-
-        if (session != null && !forcePhoneSpeaker) {
-            startUsbWavPlayback(session, wavFile)
-        } else {
-            startPhoneSpeakerWavPlayback(wavFile)
-        }
-    }
-
-    private fun startUsbWavPlayback(session: Uac2CaptureSession, wavFile: File) {
-        val previousPlayback = stopAllPlaybackInternal()
-        disableMonitorThruForGenerator()
-        currentlyPlayingWavFile = wavFile
-        playbackMode = PlaybackMode.USB_WAV
-        binding.tvWavStatus.text =
-            "Playing ${wavFile.name} -> TONEX Plug (USB ISO OUT ${session.streamInfo.playbackEndpointAddress})..."
-        updateCaptureButtons()
-
-        var launched: Job? = null
-        launched = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            var completedNaturally = false
-            try {
-                previousPlayback?.join()
-                completedNaturally = streamWavFileToUsb(session, wavFile)
-            } catch (_: CancellationException) {
-                // Normal user stop
-            } catch (t: Throwable) {
-                Log.e(TAG, "USB WAV playback failed for ${wavFile.name}", t)
-                if (!isDestroyed && !isFinishing) {
-                    binding.tvWavStatus.text = "USB WAV playback failed: ${t.message}"
-                    Toast.makeText(this@MainActivity, "USB playback failed: ${t.message}", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (playbackJob === launched) {
-                        playbackJob = null
-                        currentlyPlayingWavFile = null
-                        if (playbackMode == PlaybackMode.USB_WAV) {
-                            playbackMode = PlaybackMode.NONE
-                            if (completedNaturally && !isDestroyed && !isFinishing) {
-                                binding.tvWavStatus.text = "Finished playing ${wavFile.name} -> TONEX Plug."
-                            }
-                        }
-                        if (!isDestroyed && !isFinishing) {
-                            updateCaptureButtons()
-                        }
-                    }
-                }
-            }
-        }
-        playbackJob = launched
-        launched.start()
-    }
-
-    private suspend fun streamWavFileToUsb(
-        session: Uac2CaptureSession,
-        wavFile: File,
-    ): Boolean = withContext(Dispatchers.IO) {
-        val targetChannels = max(1, session.playbackChannels)
-        val chunkFrames = PLAYBACK_CHUNK_FRAMES
-        val buf = FloatArray(chunkFrames * targetChannels)
-        val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
-        var finishedCleanly = false
-
-        try {
-            WavFileReader(wavFile).use { reader ->
-                if (reader.sampleRateHz != session.sampleRateHz) {
-                    Log.w(
-                        TAG,
-                        "WAV sample rate ${reader.sampleRateHz} Hz differs from session ${session.sampleRateHz} Hz",
-                    )
-                }
-
-                while (isActive && session.isOpen) {
-                    val stats = session.getStats(statsScratch)
-                    if (stats != null && (stats.disconnected || !stats.running)) break
-
-                    val queued = stats?.playbackRingAvailable ?: 0
-                    if (queued >= PLAYBACK_TARGET_CUSHION_FRAMES) {
-                        delay(PLAYBACK_FEED_POLL_MS)
-                        continue
-                    }
-
-                    val read = reader.readFloatInterleaved(
-                        outInterleaved = buf,
-                        maxFrames = chunkFrames,
-                        targetChannels = targetChannels,
-                    )
-                    if (read <= 0) {
-                        if (loopWavEnabled.get() && reader.totalFrames > 0L) {
-                            reader.rewind()
-                            continue
-                        }
-                        finishedCleanly = true
-                        break
-                    }
-
-                    if (!pushAllFrames(session, buf, read)) {
-                        break
-                    }
-                }
-            }
-
-            if (finishedCleanly) {
-                session.finishPlayback()
-                // Wait briefly for remaining queued frames to play out before flipping button back
-                while (isActive && session.isOpen) {
-                    val stats = session.getStats(statsScratch) ?: break
-                    if (stats.disconnected || !stats.running || stats.playbackRingAvailable <= 0) {
-                        break
-                    }
-                    delay(PLAYBACK_FEED_POLL_MS)
-                }
-            }
-        } finally {
-            session.finishPlayback()
-        }
-        finishedCleanly
-    }
-
-    private suspend fun pushAllFrames(
-        session: Uac2CaptureSession,
-        buffer: FloatArray,
-        frameCount: Int,
-    ): Boolean {
-        if (!session.isPlaybackEnabled || session.playbackChannels <= 0) return false
-        val channels = session.playbackChannels
-        var framesSent = 0
-        while (framesSent < frameCount && session.isOpen && currentCoroutineContext().isActive) {
-            val wrote = session.writePlaybackSamples(
-                inInterleaved = buffer,
-                numFrames = frameCount - framesSent,
-                offsetFloats = framesSent * channels,
-            )
-            if (wrote < 0) return false
-            if (wrote == 0) {
-                delay(4L)
-                continue
-            }
-            framesSent += wrote
-        }
-        return framesSent == frameCount
-    }
-
-    private fun findBuiltInSpeaker(): AudioDeviceInfo? {
-        val audioManager = getSystemService(AudioManager::class.java) ?: return null
-        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        return outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-            ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-    }
-
-    private fun startPhoneSpeakerWavPlayback(wavFile: File) {
-        stopAllPlayback()
-        val speaker = findBuiltInSpeaker()
-
-        // Peek WAV bit depth: Android MediaPlayer handles 16-bit PCM WAV universally on API 28+
-        // (where MediaPlayer.setPreferredDevice exists). On API 26-27 or for 24/32-bit WAVs,
-        // use AudioTrack (ENCODING_PCM_FLOAT + setPreferredDevice, API 23+) so built-in speaker
-        // routing works reliably without unplugging USB across minSdk 26..targetSdk 35.
-        val wavBits = runCatching {
-            WavFileReader(wavFile).use { it.bitsPerSample }
-        }.getOrDefault(16)
-
-        val canRouteMediaPlayer = speaker == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        if (wavBits == 16 && canRouteMediaPlayer) {
-            if (tryStartMediaPlayerOnSpeaker(wavFile, speaker)) {
-                return
-            }
-        }
-        startAudioTrackOnSpeaker(wavFile, speaker)
-    }
-
-    private fun tryStartMediaPlayerOnSpeaker(
-        wavFile: File,
-        speaker: AudioDeviceInfo?,
-    ): Boolean {
-        var player: MediaPlayer? = null
-        return try {
-            player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(wavFile.absolutePath)
-                isLooping = loopWavEnabled.get()
-                if (speaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    setPreferredDevice(speaker)
-                }
-                setOnCompletionListener { mp ->
-                    runOnUiThread {
-                        if (mediaPlayer === mp && playbackMode == PlaybackMode.SPEAKER_MEDIA_PLAYER) {
-                            stopAllPlayback()
-                            if (!isDestroyed && !isFinishing) {
-                                binding.tvWavStatus.text = "Finished playing ${wavFile.name} -> Phone Speaker."
-                            }
-                        }
-                    }
-                }
-                setOnErrorListener { mp, what, extra ->
-                    Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
-                    runOnUiThread {
-                        if (mediaPlayer === mp) {
-                            if (!isDestroyed && !isFinishing) {
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Speaker playback error ($what/$extra)",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                            stopAllPlayback()
-                        }
-                    }
-                    true
-                }
-                prepare()
-                if (speaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    setPreferredDevice(speaker)
-                }
-                start()
-            }
-            mediaPlayer = player
-            currentlyPlayingWavFile = wavFile
-            playbackMode = PlaybackMode.SPEAKER_MEDIA_PLAYER
-            val routeLabel = speaker?.productName?.toString()?.ifBlank { "Built-in Speaker" } ?: "Phone Speaker"
-            binding.tvWavStatus.text = "Playing ${wavFile.name} -> $routeLabel (MediaPlayer, no unplug)..."
-            updateCaptureButtons()
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "MediaPlayer failed for ${wavFile.name}, falling back to AudioTrack", t)
-            runCatching { player?.release() }
-            false
-        }
-    }
-
-    private fun startAudioTrackOnSpeaker(
-        wavFile: File,
-        speaker: AudioDeviceInfo?,
-    ) {
-        val previousPlayback = stopAllPlaybackInternal()
-        currentlyPlayingWavFile = wavFile
-        playbackMode = PlaybackMode.SPEAKER_AUDIO_TRACK
-        val routeLabel = speaker?.productName?.toString()?.ifBlank { "Built-in Speaker" } ?: "Phone Speaker"
-        binding.tvWavStatus.text = "Playing ${wavFile.name} -> $routeLabel (AudioTrack, no unplug)..."
-        updateCaptureButtons()
-
-        var launched: Job? = null
-        launched = lifecycleScope.launch(start = CoroutineStart.LAZY) {
-            var completedNaturally = false
-            try {
-                previousPlayback?.join()
-                completedNaturally = streamWavFileToSpeakerTrack(wavFile, speaker)
-            } catch (_: CancellationException) {
-                // Normal stop
-            } catch (t: Throwable) {
-                Log.e(TAG, "AudioTrack speaker playback failed", t)
-                if (!isDestroyed && !isFinishing) {
-                    binding.tvWavStatus.text = "Speaker playback failed: ${t.message}"
-                    Toast.makeText(this@MainActivity, "Speaker playback failed: ${t.message}", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                withContext(NonCancellable + Dispatchers.Main) {
-                    if (playbackJob === launched) {
-                        playbackJob = null
-                        currentlyPlayingWavFile = null
-                        if (playbackMode == PlaybackMode.SPEAKER_AUDIO_TRACK) {
-                            playbackMode = PlaybackMode.NONE
-                            if (completedNaturally && !isDestroyed && !isFinishing) {
-                                binding.tvWavStatus.text = "Finished playing ${wavFile.name} -> Phone Speaker."
-                            }
-                        }
-                        if (!isDestroyed && !isFinishing) {
-                            updateCaptureButtons()
-                        }
-                    }
-                }
-            }
-        }
-        playbackJob = launched
-        launched.start()
-    }
-
-    private suspend fun streamWavFileToSpeakerTrack(
-        wavFile: File,
-        speaker: AudioDeviceInfo?,
-    ): Boolean = withContext(Dispatchers.IO) {
-        var completed = false
-        WavFileReader(wavFile).use { reader ->
-            val outChannels = if (reader.channels <= 1) 1 else 2
-            val frameBytes = outChannels * 4 // ENCODING_PCM_FLOAT
-            val channelMask = if (outChannels == 1) {
-                AudioFormat.CHANNEL_OUT_MONO
-            } else {
-                AudioFormat.CHANNEL_OUT_STEREO
-            }
-            val rawMinBuf = AudioTrack.getMinBufferSize(
-                reader.sampleRateHz,
-                channelMask,
-                AudioFormat.ENCODING_PCM_FLOAT,
-            ).coerceAtLeast(4096)
-            val bufSizeBytes = ((rawMinBuf * 2 + frameBytes - 1) / frameBytes) * frameBytes
-
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(reader.sampleRateHz)
-                        .setChannelMask(channelMask)
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .build()
-                )
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(bufSizeBytes)
-                .build()
-
-            var totalFramesWritten = 0L
-            try {
-                if (speaker != null) {
-                    track.preferredDevice = speaker
-                }
-                track.play()
-
-                val buf = FloatArray(PLAYBACK_CHUNK_FRAMES * outChannels)
-                var writeFailed = false
-                while (isActive && !writeFailed) {
-                    val got = reader.readFloatInterleaved(
-                        outInterleaved = buf,
-                        maxFrames = PLAYBACK_CHUNK_FRAMES,
-                        targetChannels = outChannels,
-                    )
-                    if (got <= 0) {
-                        if (loopWavEnabled.get() && reader.totalFrames > 0L) {
-                            reader.rewind()
-                            continue
-                        }
-                        completed = true
-                        break
-                    }
-                    val totalFloats = got * outChannels
-                    var written = 0
-                    while (written < totalFloats && isActive) {
-                        val n = track.write(
-                            buf,
-                            written,
-                            totalFloats - written,
-                            AudioTrack.WRITE_BLOCKING,
-                        )
-                        if (n < 0) {
-                            Log.w(TAG, "AudioTrack.write failed with code $n")
-                            writeFailed = true
-                            break
-                        }
-                        if (n == 0) break
-                        written += n
-                    }
-                    totalFramesWritten += (written / outChannels).toLong()
-                }
-
-                // On natural EOF, let AudioTrack play out the remaining buffered tail before releasing.
-                if (completed && isActive && totalFramesWritten > 0L) {
-                    runCatching { track.stop() }
-                    val bufferDurationMs = (bufSizeBytes.toLong() * 1000L) /
-                        max(1L, reader.sampleRateHz.toLong() * frameBytes.toLong())
-                    val drainDeadlineMs = SystemClock.elapsedRealtime() + bufferDurationMs + 150L
-                    while (isActive && SystemClock.elapsedRealtime() < drainDeadlineMs) {
-                        val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                        if (head >= totalFramesWritten) break
-                        delay(15L)
-                    }
-                }
-            } finally {
-                if (!completed) {
-                    runCatching { track.pause() }
-                    runCatching { track.flush() }
-                }
-                runCatching { track.stop() }
-                runCatching { track.release() }
-            }
-        }
-        completed
-    }
-
-    private fun disableMonitorThruForGenerator() {
-        monitorThruEnabled.set(false)
-        if (binding.swMonitorThru.isChecked) {
-            binding.swMonitorThru.isChecked = false
-        }
-    }
-
-    private fun stopAllPlaybackInternal(): Job? {
-        val job = playbackJob
-        playbackJob = null
-        job?.cancel()
-
-        val player = mediaPlayer
-        mediaPlayer = null
-        if (player != null) {
-            runCatching {
-                if (player.isPlaying) player.stop()
-            }
-            runCatching { player.release() }
-        }
-
-        if (playbackMode == PlaybackMode.USB_WAV || playbackMode == PlaybackMode.USB_TONE) {
-            activeSession?.finishPlayback()
-        }
-        currentlyPlayingWavFile = null
-        playbackMode = PlaybackMode.NONE
-        return job
-    }
-
-    private fun stopAllPlayback() {
-        stopAllPlaybackInternal()
-        if (::binding.isInitialized && !isDestroyed && !isFinishing) {
-            updateCaptureButtons()
-        }
-    }
-
     private fun shareLastWav() {
         val wavFile = lastWavFile?.takeIf { it.exists() } ?: return
         runCatching {
-            val uri = FileProvider.getUriForFile(
-                this,
-                "${packageName}.fileprovider",
-                wavFile,
-            )
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", wavFile)
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "audio/wav"
                 putExtra(Intent.EXTRA_SUBJECT, "TONEX UAC2 Capture (${wavFile.name})")
@@ -1412,44 +1099,20 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Milestone 0: Non-destructive Descriptor Probe & JSON Export
-    // -------------------------------------------------------------------------
-
-    private fun startProbeFlow() {
-        if (probeInProgress || isCaptureBusy()) return
-        val target = selectedDevice ?: run {
-            refreshDevices()
-            selectedDevice
-        } ?: return
-
-        if (!usbManager.hasPermission(target.usbDevice)) {
-            pendingAction = PendingPermissionAction.PROBE
-            binding.tvSummary.text = "Requesting Android USB permission for ${target.displayName}..."
-            usbManager.requestPermission(target.usbDevice)
-            return
-        }
-        runNativeProbe(target)
-    }
-
-    private fun runNativeProbe(target: Uac2DeviceInfo) {
-        if (probeInProgress || isCaptureBusy()) return
+    private fun runProbeFlow() {
+        if (probeInProgress || client.sessionState.value is Uac2SessionState.Streaming) return
+        val target = selectedDevice ?: client.refreshDevices().firstOrNull() ?: return
         val allowTempDetach = binding.swTempDetachClock.isChecked
         probeInProgress = true
-        updateCaptureButtons()
+        updateUiButtons()
         binding.tvSummary.text = "Probing ${target.displayName} via libusb_wrap_sys_device()..."
 
         lifecycleScope.launch {
             val result = try {
-                usbManager.probeDevice(
-                    device = target.usbDevice,
-                    allowTemporaryDetachForClockQuery = allowTempDetach,
-                )
+                client.probeDevice(target, allowTempDetach)
             } finally {
                 probeInProgress = false
-                if (!isDestroyed && !isFinishing) {
-                    updateCaptureButtons()
-                }
+                if (!isDestroyed && !isFinishing) updateUiButtons()
             }
             if (isDestroyed || isFinishing) return@launch
 
@@ -1459,14 +1122,12 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
                 binding.tvRawJson.text = report.prettyJson
                 binding.btnCopyJson.isEnabled = true
                 binding.btnShareReport.isEnabled = true
-                Log.i(TAG, "UAC2 probe succeeded:\n${report.toHumanReadableSummary()}")
             }.onFailure { err ->
                 lastReport = null
                 binding.tvSummary.text = "Probe failed: ${err::class.java.simpleName}: ${err.message}"
                 binding.tvRawJson.text = "{}"
                 binding.btnCopyJson.isEnabled = false
                 binding.btnShareReport.isEnabled = false
-                Log.e(TAG, "UAC2 probe failed", err)
             }
         }
     }
@@ -1496,11 +1157,7 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
 
             writeResult.onSuccess { outFile ->
                 runCatching {
-                    val uri = FileProvider.getUriForFile(
-                        this@MainActivity,
-                        "${packageName}.fileprovider",
-                        outFile,
-                    )
+                    val uri = FileProvider.getUriForFile(this@MainActivity, "${packageName}.fileprovider", outFile)
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "application/json"
                         putExtra(Intent.EXTRA_SUBJECT, "UAC2 Probe Report (${report.vidPid})")
@@ -1519,26 +1176,15 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         }
     }
 
-    private fun pruneOldFiles(dir: File, keepCount: Int, protectedFile: File? = null) {
+    private fun pruneOldFiles(dir: File, keepCount: Int) {
         val existing = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
         existing.drop(keepCount).forEach { file ->
-            if (protectedFile == null || file.absolutePath != protectedFile.absolutePath) {
-                runCatching { file.delete() }
-            }
+            runCatching { file.delete() }
         }
     }
 
     companion object {
         private const val TAG = "ToneXUac2Sample"
-        private const val POLL_INTERVAL_MS = 18L
-        private const val WAV_RECORD_SECONDS = 10
-        private const val PEAK_DECAY_DB_PER_TICK = 0.8f
-        private const val MONITOR_THRU_GAIN = 0.5f // -6 dB safety headroom
-        private const val MONITOR_THRU_PREFILL_FRAMES = 1536 // ~35 ms @ 44.1 kHz jitter cushion
-        private const val PLAYBACK_CHUNK_FRAMES = 512
-        private const val PLAYBACK_TARGET_CUSHION_FRAMES = 4096 // ~93 ms @ 44.1 kHz
-        private const val PLAYBACK_FEED_POLL_MS = 8L
-        private const val TEST_TONE_FREQ_HZ = 440.0
-        private const val TEST_TONE_AMPLITUDE = 0.25 // -12 dBFS
+        private const val MIXER_DRAG_THROTTLE_MS = 60L
     }
 }
