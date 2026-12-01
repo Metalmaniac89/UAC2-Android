@@ -272,7 +272,7 @@ void queryClockSource(
         out.status = "OK" + reattachNote;
     } else if (curRc == LIBUSB_ERROR_BUSY || (!allowTemporaryDetach && kernelActive == 1)) {
         out.status = std::string("KERNEL_DRIVER_ACTIVE (") + formatTransferRc(curRc) +
-                     "; enable temporary detach or use M1 capture)";
+                     "; enable temporary detach or start full-duplex session)";
     } else {
         out.status = std::string("CONTROL_TRANSFER_FAILED (cur=") + formatTransferRc(curRc) +
                      ", range=" + formatTransferRc(rangeRc) + ")" + reattachNote;

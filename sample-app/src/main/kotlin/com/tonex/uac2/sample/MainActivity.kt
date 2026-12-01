@@ -525,9 +525,11 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
             val pollMaxFrames = (sampleRateHz / 25).coerceIn(1024, 4096)
             val sampleBuf = FloatArray(pollMaxFrames * channels)
             val monitorBuf = FloatArray(pollMaxFrames * pbChannels)
+            val monitorPrefillSilence = FloatArray(MONITOR_THRU_PREFILL_FRAMES * pbChannels)
             val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
             val meterAcc = AudioLevelMeter.StereoAccumulator()
 
+            var monitorThruPrimed = false
             var wavWriter: WavFileWriter? = null
             var activeWavFormat = WavFormat.PCM_16
             val targetRecordFrames = sampleRateHz.toLong() * WAV_RECORD_SECONDS.toLong()
@@ -593,6 +595,10 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
 
             try {
                 while (isActive && session.isOpen) {
+                    if (!monitorThruEnabled.get()) {
+                        monitorThruPrimed = false
+                    }
+
                     // Start a new WAV recording if user tapped Record
                     if (recordingRequested.get() && wavWriter == null) {
                         val dir = File(filesDir, "recordings").apply { mkdirs() }
@@ -626,6 +632,15 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
 
                         // Optional Monitor Thru (Capture -> TONEX Plug Headphones @ -6 dB gain)
                         if (monitorThruEnabled.get() && session.isPlaybackEnabled) {
+                            if (!monitorThruPrimed) {
+                                // Pre-prime playback ring with ~35 ms silence cushion so 18 ms
+                                // Kotlin polling jitter never underruns the crystal-locked ISO OUT ring.
+                                session.writePlaybackSamples(
+                                    monitorPrefillSilence,
+                                    MONITOR_THRU_PREFILL_FRAMES,
+                                )
+                                monitorThruPrimed = true
+                            }
                             if (channels == pbChannels) {
                                 val count = got * channels
                                 for (i in 0 until count) {
@@ -1519,6 +1534,7 @@ class MainActivity : AppCompatActivity(), Uac2UsbManager.Listener {
         private const val WAV_RECORD_SECONDS = 10
         private const val PEAK_DECAY_DB_PER_TICK = 0.8f
         private const val MONITOR_THRU_GAIN = 0.5f // -6 dB safety headroom
+        private const val MONITOR_THRU_PREFILL_FRAMES = 1536 // ~35 ms @ 44.1 kHz jitter cushion
         private const val PLAYBACK_CHUNK_FRAMES = 512
         private const val PLAYBACK_TARGET_CUSHION_FRAMES = 4096 // ~93 ms @ 44.1 kHz
         private const val PLAYBACK_FEED_POLL_MS = 8L
