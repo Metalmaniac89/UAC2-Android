@@ -37,6 +37,7 @@ void writeChannelJson(std::ostringstream& os, const Uac2FeatureUnitMixerState& s
        << "\"muted\":" << (st.muted ? "true" : "false") << ","
        << "\"volumeReadable\":" << (st.volumeReadable ? "true" : "false") << ","
        << "\"volumeWritable\":" << (st.volumeWritable ? "true" : "false") << ","
+       << "\"softwareFallback\":" << (st.softwareFallback ? "true" : "false") << ","
        << "\"minDb\":" << formatFloat(st.minDb) << ","
        << "\"maxDb\":" << formatFloat(st.maxDb) << ","
        << "\"resDb\":" << formatFloat(st.resDb) << ","
@@ -66,6 +67,14 @@ int16_t uac2VolumeDbToRaw(float db) noexcept {
         static_cast<double>(kUac2VolumeMinFiniteRaw),
         static_cast<double>(kUac2VolumeMaxRaw));
     return static_cast<int16_t>(clamped);
+}
+
+float uac2DbToLinearGain(float db, bool muted) noexcept {
+    if (muted || !std::isfinite(db) || db <= -96.0f) {
+        return 0.0f;
+    }
+    const float clampedDb = std::clamp(db, -96.0f, 12.0f);
+    return std::clamp(std::pow(10.0f, clampedDb / 20.0f), 0.0f, 4.0f);
 }
 
 bool parseUac2VolumeRangeResponse(

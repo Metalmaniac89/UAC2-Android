@@ -197,9 +197,16 @@ private:
         uint8_t featureUnitId,
         uint8_t channels,
         const Uac2FeatureUnit* fuDesc,
+        bool isCapturePath,
         Uac2FeatureUnitMixerState& outState);
-    bool setFeatureUnitMuteLocked(Uac2FeatureUnitMixerState& state, bool muted);
-    bool setFeatureUnitVolumeLocked(Uac2FeatureUnitMixerState& state, float volumeDb);
+    bool setFeatureUnitMuteLocked(
+        Uac2FeatureUnitMixerState& state,
+        bool muted,
+        std::atomic<float>& swGainTarget);
+    bool setFeatureUnitVolumeLocked(
+        Uac2FeatureUnitMixerState& state,
+        float volumeDb,
+        std::atomic<float>& swGainTarget);
 
     void usbThreadMain();
     void teardownUsbResourcesLocked();
@@ -253,8 +260,10 @@ private:
     bool controlClosed_ = true;
     Uac2HardwareMixerInfo mixerInfo_{};
 
-    // RT thread playback active tracking (accessed exclusively on usbThread_)
+    // RT thread playback active & smoothed software DSP gain tracking (accessed exclusively on usbThread_)
     bool playbackHadAudio_ = false;
+    float captureSwGainCurrent_ = 1.0f;
+    float playbackSwGainCurrent_ = 1.0f;
 
     // Interface claim/detach bookkeeping (protected by lifecycleMutex_)
     bool acDetached_ = false;
@@ -282,6 +291,8 @@ private:
     std::atomic<bool> disconnected_{false};
     std::atomic<bool> playbackProducerActive_{false};
     std::atomic<bool> monitorFeedEnabled_{false};
+    std::atomic<float> captureSwGainTarget_{1.0f};
+    std::atomic<float> playbackSwGainTarget_{1.0f};
     std::atomic<uint32_t> inFlightCount_{0};
     std::atomic<int32_t> lastErrorCode_{0};
 

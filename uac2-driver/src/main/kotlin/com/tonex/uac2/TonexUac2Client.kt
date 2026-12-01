@@ -147,6 +147,8 @@ class TonexUac2Client(
     private val monitorThruEnabled = AtomicBoolean(false)
     private val monitorThruGen = AtomicLong(0L)
     private val recordingRequested = AtomicBoolean(false)
+    private val mixBackingTrackIntoRecording = AtomicBoolean(false)
+    private val backingMixRing = BackingMixRing(capacityFrames = 16384, channels = 2)
     private val pendingRecordReq = AtomicReference<PendingRecordRequest?>(null)
     private val recordFinalizedSignal = AtomicReference<CompletableDeferred<File?>?>(null)
     private val loopPlaybackFlag = AtomicBoolean(false)
@@ -481,6 +483,17 @@ class TonexUac2Client(
         }
     }
 
+    /**
+     * When enabled, mixes active USB backing-track playback into recorded WAV files alongside
+     * captured guitar audio (default `false` = isolated guitar track).
+     */
+    fun setMixBackingTrackIntoRecording(enabled: Boolean) {
+        mixBackingTrackIntoRecording.set(enabled)
+    }
+
+    val isMixBackingTrackIntoRecordingEnabled: Boolean
+        get() = mixBackingTrackIntoRecording.get()
+
     fun setMonitorThruEnabled(enabled: Boolean) {
         val gen = monitorThruGen.incrementAndGet()
         if (enabled) {
@@ -643,6 +656,7 @@ class TonexUac2Client(
             }
         }
         activeSession?.finishPlayback()
+        backingMixRing.clear()
         _playbackStatus.value = PlaybackStatus()
     }
 
@@ -758,6 +772,7 @@ class TonexUac2Client(
         val sampleRateHz = max(8000, info.sampleRateHz)
         val pollMaxFrames = (sampleRateHz / 25).coerceIn(1024, 4096)
         val sampleBuf = FloatArray(pollMaxFrames * channels)
+        val mixRecordBuf = FloatArray(pollMaxFrames * channels)
         val monitorThruBuf = FloatArray(pollMaxFrames * pbChannels)
         val monitorPrefillSilence = FloatArray(MONITOR_THRU_PREFILL_FRAMES * pbChannels)
         val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
@@ -827,6 +842,11 @@ class TonexUac2Client(
                         targetRecordFrames = req.maxDurationSeconds?.let { it.toLong() * sampleRateHz.toLong() }
                         wavWriter = runCatching {
                             WavFileWriter(req.file, sampleRateHz, channels, req.format)
+                        }.onSuccess {
+                            // Align backingMixRing read cursor with current USB playback ring depth so
+                            // mixed backing audio aligns with what the guitarist hears in headphones.
+                            val pbQueued = session.getStats(statsScratch)?.playbackRingAvailable ?: 0
+                            backingMixRing.trimToTail(pbQueued)
                         }.onFailure { err ->
                             Log.e(TAG, "Failed to open WavFileWriter", err)
                             recordingRequested.set(false)
@@ -890,7 +910,7 @@ class TonexUac2Client(
                         session.writePlaybackSamples(monitorThruBuf, got)
                     }
 
-                    // Write active WAV recording
+                    // Write active WAV recording (guitar-only by default, or guitar + backing mix)
                     val writer = wavWriter
                     if (writer != null) {
                         val limit = targetRecordFrames
@@ -901,8 +921,23 @@ class TonexUac2Client(
                         }
                         var writeErr: Throwable? = null
                         if (toWrite > 0) {
+                            val recordBuf = if (mixBackingTrackIntoRecording.get() &&
+                                backingMixRing.availableFrames() > 0
+                            ) {
+                                System.arraycopy(sampleBuf, 0, mixRecordBuf, 0, toWrite * channels)
+                                val pbMixer = _hardwareMixer.value?.playback
+                                val backingGain = if (pbMixer != null && pbMixer.softwareFallback) {
+                                    dbToLinearGain(pbMixer.currentDb, pbMixer.muted)
+                                } else {
+                                    1.0f
+                                }
+                                backingMixRing.mixInto(mixRecordBuf, toWrite, channels, backingGain)
+                                mixRecordBuf
+                            } else {
+                                sampleBuf
+                            }
                             writeErr = runCatching {
-                                writer.writeFloatInterleaved(sampleBuf, toWrite)
+                                writer.writeFloatInterleaved(recordBuf, toWrite)
                             }.exceptionOrNull()
                             if (writeErr != null) {
                                 recordingRequested.set(false)
@@ -1002,6 +1037,7 @@ class TonexUac2Client(
             }
 
             if (!pushAllFrames(session, buf, got)) break
+            backingMixRing.write(buf, got, channels)
         }
 
         if (finishedCleanly) {
@@ -1012,6 +1048,7 @@ class TonexUac2Client(
                 delay(PLAYBACK_FEED_POLL_MS)
             }
         }
+        backingMixRing.clear()
     }
 
     private suspend fun streamTestToneToUsb(
@@ -1091,5 +1128,80 @@ class TonexUac2Client(
         private const val PLAYBACK_TARGET_CUSHION_FRAMES = 4096
         private const val PLAYBACK_FEED_POLL_MS = 8L
         private const val PERMISSION_TIMEOUT_MS = 30_000L
+
+        internal fun dbToLinearGain(db: Float, muted: Boolean): Float {
+            if (muted || !db.isFinite() || db <= -96.0f) return 0.0f
+            val clamped = db.coerceIn(-96.0f, 12.0f)
+            return Math.pow(10.0, clamped / 20.0).toFloat().coerceIn(0.0f, 4.0f)
+        }
+    }
+}
+
+/**
+ * Thread-safe bounded ring buffer holding recent backing-track frames so optional
+ * guitar + backing-track WAV recording mixes time-aligned audio without allocations.
+ */
+internal class BackingMixRing(
+    private val capacityFrames: Int = 16384,
+    private val channels: Int = 2,
+) {
+    private val buf = FloatArray(capacityFrames * channels)
+    private var readIdx = 0L
+    private var writeIdx = 0L
+
+    @Synchronized
+    fun clear() {
+        readIdx = 0L
+        writeIdx = 0L
+    }
+
+    @Synchronized
+    fun availableFrames(): Int = (writeIdx - readIdx).toInt().coerceIn(0, capacityFrames)
+
+    @Synchronized
+    fun write(src: FloatArray, frameCount: Int, srcChannels: Int) {
+        if (frameCount <= 0 || srcChannels <= 0) return
+        val maxFit = min(frameCount, src.size / srcChannels)
+        for (f in 0 until maxFit) {
+            val slot = (writeIdx % capacityFrames).toInt()
+            val dstBase = slot * channels
+            val srcBase = f * srcChannels
+            for (c in 0 until channels) {
+                val srcCh = if (c < srcChannels) c else (srcChannels - 1)
+                buf[dstBase + c] = src[srcBase + srcCh]
+            }
+            writeIdx++
+            if (writeIdx - readIdx > capacityFrames.toLong()) {
+                readIdx = writeIdx - capacityFrames.toLong()
+            }
+        }
+    }
+
+    @Synchronized
+    fun trimToTail(keepFrames: Int) {
+        val clamped = keepFrames.coerceIn(0, capacityFrames).toLong()
+        val avail = writeIdx - readIdx
+        if (avail > clamped) {
+            readIdx = writeIdx - clamped
+        }
+    }
+
+    @Synchronized
+    fun mixInto(dst: FloatArray, frameCount: Int, dstChannels: Int, backingGain: Float = 1.0f): Int {
+        if (frameCount <= 0 || dstChannels <= 0) return 0
+        val avail = (writeIdx - readIdx).toInt().coerceAtLeast(0)
+        val toMix = min(min(frameCount, avail), dst.size / dstChannels)
+        for (f in 0 until toMix) {
+            val slot = (readIdx % capacityFrames).toInt()
+            val srcBase = slot * channels
+            val dstBase = f * dstChannels
+            for (c in 0 until dstChannels) {
+                val srcCh = if (c < channels) c else (channels - 1)
+                val mixed = dst[dstBase + c] + buf[srcBase + srcCh] * backingGain
+                dst[dstBase + c] = if (mixed.isFinite()) mixed.coerceIn(-1.0f, 1.0f) else dst[dstBase + c]
+            }
+            readIdx++
+        }
+        return toMix
     }
 }

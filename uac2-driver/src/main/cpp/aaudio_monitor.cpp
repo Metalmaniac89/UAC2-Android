@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <dlfcn.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -24,6 +25,17 @@ namespace {
 constexpr uint8_t kMonitorChannels = 2;
 constexpr size_t kDrainChunkFrames = 256;
 constexpr int kMaxReconnectAttempts = 4;
+constexpr int32_t kAaudioUsageGame = 14; // AAUDIO_USAGE_GAME (API 28+)
+
+void setUsageGameIfSupported(AAudioStreamBuilder* builder) {
+    using SetUsageFn = void (*)(AAudioStreamBuilder*, int32_t);
+    static SetUsageFn fn = reinterpret_cast<SetUsageFn>(
+        dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setUsage"));
+    if (fn && builder) {
+        // Signals low-latency / gaming audio path on API 28+ (including Samsung Buds / BLE LC3).
+        fn(builder, kAaudioUsageGame);
+    }
+}
 
 aaudio_result_t tryOpenOutputStream(
     int32_t deviceId,
@@ -43,6 +55,7 @@ aaudio_result_t tryOpenOutputStream(
     AAudioStreamBuilder_setChannelCount(builder, kMonitorChannels);
     AAudioStreamBuilder_setPerformanceMode(builder, perfMode);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+    setUsageGameIfSupported(builder);
     if (deviceId > 0) {
         AAudioStreamBuilder_setDeviceId(builder, deviceId);
     }
@@ -97,7 +110,14 @@ bool AaudioLiveMonitor::start(
         sampleRateHz_.store(0, std::memory_order_relaxed);
         latencyMicros_.store(0, std::memory_order_relaxed);
 
-        if (!openAndStartStreamLocked(/*isRecovery=*/false)) {
+        bool started = openAndStartStreamLocked(/*isRecovery=*/false);
+        if (!started) {
+            // One UI AudioFlinger occasionally returns transient AAUDIO_ERROR_DISCONNECTED
+            // right after USB route changes; perform a single clean retry after 120 ms.
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            started = openAndStartStreamLocked(/*isRecovery=*/false);
+        }
+        if (!started) {
             ring_.store(nullptr, std::memory_order_release);
             feedEnabledFlag_.store(nullptr, std::memory_order_release);
             {

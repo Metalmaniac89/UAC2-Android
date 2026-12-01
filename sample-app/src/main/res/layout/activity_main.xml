@@ -260,6 +260,13 @@
                     android:checked="true"
                     android:text="@string/record_24bit_wav" />
 
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swMixBackingIntoWav"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/mix_backing_into_wav" />
+
                 <TextView
                     android:id="@+id/tvWavStatus"
                     android:layout_width="match_parent"

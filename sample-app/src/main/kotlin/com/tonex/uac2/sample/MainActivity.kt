@@ -284,6 +284,9 @@ class MainActivity : AppCompatActivity() {
             if (suppressMonitorThruCallback) return@setOnCheckedChangeListener
             client.setMonitorThruEnabled(isChecked)
         }
+        binding.swMixBackingIntoWav.setOnCheckedChangeListener { _, isChecked ->
+            client.setMixBackingTrackIntoRecording(isChecked)
+        }
     }
 
     private fun observeClientFlows() {
@@ -593,9 +596,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             binding.tvMixerStatus.text = buildString {
-                append("Capture FU ${mixer.capture.featureUnitId}: ")
+                val capMode = if (mixer.capture.softwareFallback) "SW DSP" else "HW FU ${mixer.capture.featureUnitId}"
+                val pbMode = if (mixer.playback.softwareFallback) "SW DSP" else "HW FU ${mixer.playback.featureUnitId}"
+                append("Capture ($capMode): ")
                 append(if (mixer.capture.hasValidRange) "[${fmtDb(mixer.capture.minDb)}..${fmtDb(mixer.capture.maxDb)} dB, step ${fmtDb(mixer.capture.resDb)}]" else "fixed")
-                append(" | Playback FU ${mixer.playback.featureUnitId}: ")
+                append(" | Playback ($pbMode): ")
                 append(if (mixer.playback.hasValidRange) "[${fmtDb(mixer.playback.minDb)}..${fmtDb(mixer.playback.maxDb)} dB, step ${fmtDb(mixer.playback.resDb)}]" else "fixed")
             }
 
@@ -653,8 +658,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun formatMixerLabel(title: String, ch: Uac2MixerChannelInfo, db: Float): String {
-        val fu = if (ch.featureUnitId > 0) "FU ${ch.featureUnitId}" else "FU -"
-        return "$title ($fu): ${fmtDb(db)} dB" + if (ch.muted) " [MUTED]" else ""
+        val tag = when {
+            ch.softwareFallback -> "SW DSP"
+            ch.featureUnitId > 0 -> "FU ${ch.featureUnitId}"
+            else -> "FU -"
+        }
+        return "$title ($tag): ${fmtDb(db)} dB" + if (ch.muted) " [MUTED]" else ""
     }
 
     private fun fmtDb(db: Float): String = String.format(Locale.US, "%.1f", db)

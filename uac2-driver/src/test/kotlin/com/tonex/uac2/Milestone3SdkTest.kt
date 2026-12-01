@@ -300,4 +300,39 @@ class Milestone3SdkTest {
         assertEquals(0, badOob.consumedInFrames)
         assertEquals(0, badOob.producedOutFrames)
     }
+
+    @Test
+    fun backingMixRingTrimsToTailAndMixesWithGainAndClamp() {
+        val ring = BackingMixRing(capacityFrames = 64, channels = 2)
+        val backing = FloatArray(20 * 2) { idx -> ((idx / 2) + 1) * 0.05f }
+        ring.write(backing, 20, 2)
+        assertEquals(20, ring.availableFrames())
+
+        // Keep only the last 4 frames (frames 16..19 -> values 0.85, 0.90, 0.95, 1.00)
+        ring.trimToTail(4)
+        assertEquals(4, ring.availableFrames())
+
+        val guitar = FloatArray(4 * 2) { 0.30f }
+        val mixed = ring.mixInto(guitar, 4, 2, backingGain = 0.5f)
+        assertEquals(4, mixed)
+        assertEquals(0, ring.availableFrames())
+
+        // Frame 0: 0.30 + 0.85 * 0.5 = 0.725
+        assertEquals(0.725f, guitar[0], 1e-4f)
+        // Frame 3: 0.30 + 1.00 * 0.5 = 0.800
+        assertEquals(0.800f, guitar[6], 1e-4f)
+
+        // Verify clipping protection at +/-1.0
+        ring.write(floatArrayOf(0.9f, -0.9f), 1, 2)
+        val loud = floatArrayOf(0.8f, -0.8f)
+        ring.mixInto(loud, 1, 2, backingGain = 1.0f)
+        assertEquals(1.0f, loud[0], 1e-6f)
+        assertEquals(-1.0f, loud[1], 1e-6f)
+
+        // Verify softwareFallback JSON flag parsing
+        val swJson = """{"capture":{"available":true,"featureUnitId":2,"softwareFallback":true,"volumeWritable":true,"minDb":-60.0,"maxDb":6.0,"resDb":0.5}}"""
+        val parsed = Uac2HardwareMixerInfo.fromJson(swJson)
+        assertTrue(parsed.capture.softwareFallback)
+        assertEquals(6.0f, parsed.capture.maxDb, 1e-4f)
+    }
 }

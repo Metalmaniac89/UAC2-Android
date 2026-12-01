@@ -24,6 +24,7 @@
     <string name="mute">Mute</string>
     <string name="monitor_thru">Monitor Thru (Capture → TONEX Headphones, -6 dB)</string>
     <string name="record_24bit_wav">Record 24-bit PCM WAV (off = 16-bit PCM)</string>
+    <string name="mix_backing_into_wav">Mix Backing Track into WAV Recording (off = guitar only)</string>
     <string name="loop_wav">Loop Backing Track / WAV Playback</string>
     <string name="route_phone_speaker">Route Last WAV to Phone Speaker (no USB unplug)</string>
     <string name="capture_idle">Idle — tap Start Full-Duplex to stream UAC2 ISO IN + OUT audio (Foreground Service auto-enabled).</string>

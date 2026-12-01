@@ -31,6 +31,7 @@ struct Uac2FeatureUnitMixerState {
     bool volumeWritable = false;
     bool useMasterVolume = true; // true = target ch 0; false = target ch 1..channels
     bool useMasterMute = true;   // true = target ch 0; false = target ch 1..channels
+    bool softwareFallback = false; // true when hardware FU ignores SET_CUR and native DSP gain/mute is active
     float minDb = 0.0f;
     float maxDb = 0.0f;
     float resDb = 0.0f;
@@ -50,6 +51,9 @@ float uac2VolumeRawToDb(int16_t raw) noexcept;
 // Converts floating-point dB to UAC2 signed 16-bit 1/256 dB raw value (rounded to nearest).
 // Non-finite / <= -128.0f clamps safely to kUac2VolumeMinFiniteRaw (0x8001); +inf clamps to 0x7FFF.
 int16_t uac2VolumeDbToRaw(float db) noexcept;
+
+// Converts mixer dB + mute state into a linear float gain factor for native software DSP fallback.
+float uac2DbToLinearGain(float db, bool muted) noexcept;
 
 // Parses a UAC2 Layout 2 RANGE response for FU_VOLUME_CONTROL:
 //   uint16_t wNumSubRanges (LE)

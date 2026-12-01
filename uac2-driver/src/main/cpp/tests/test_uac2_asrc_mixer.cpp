@@ -471,13 +471,89 @@ void testUac2MixerMathAndRangeParsing() {
     info.capture.channels = 2;
     info.capture.muteWritable = true;
     info.capture.volumeWritable = true;
-    info.capture.minDb = -64.0f;
-    info.capture.maxDb = 0.0f;
+    info.capture.softwareFallback = true;
+    info.capture.minDb = -60.0f;
+    info.capture.maxDb = 6.0f;
     info.capture.resDb = 0.5f;
     info.capture.currentDb = -6.0f;
     const std::string json = toHardwareMixerJson(info);
     expect(json.find("\"featureUnitId\":2") != std::string::npos, "JSON contains capture FU 2");
+    expect(json.find("\"softwareFallback\":true") != std::string::npos, "JSON contains softwareFallback=true");
     expect(json.find("\"currentDb\":-6.0000") != std::string::npos, "JSON contains -6.0000 dB");
+
+    // 5. Software DSP linear gain conversion
+    expect(std::fabs(uac2DbToLinearGain(0.0f, false) - 1.0f) < 1e-5f, "0 dB unmuted -> 1.0");
+    expect(std::fabs(uac2DbToLinearGain(-6.0f, false) - 0.501187f) < 1e-3f, "-6 dB unmuted -> ~0.501");
+    expect(uac2DbToLinearGain(0.0f, true) == 0.0f, "muted -> 0.0");
+    expect(uac2DbToLinearGain(-100.0f, false) == 0.0f, "<= -96 dB -> 0.0");
+    expect(uac2DbToLinearGain(std::numeric_limits<float>::quiet_NaN(), false) == 0.0f, "NaN -> 0.0");
+}
+
+void testAsrc60sLowLatency1024Ring() {
+    constexpr double kActualSrcRate = 44099.08;
+    constexpr double kActualDstRate = 48000.00;
+    constexpr uint8_t kChannels = 2;
+    constexpr size_t kRingCapacity = 1024;
+    constexpr size_t kTargetFill = 512;
+    constexpr double kTickSec = 0.004;
+    constexpr size_t kTotalTicks = 15000; // 60s
+    constexpr size_t kOutBurstFrames = 192;
+    constexpr double kToneFreqHz = 937.5;
+
+    SpscAudioRingBuffer ring;
+    expect(ring.init(kRingCapacity, kChannels), "low-lat 1024 ring init");
+
+    AsrcResampler asrc;
+    AsrcResampler::Config cfg;
+    cfg.nominalSrcRateHz = 44100.0;
+    cfg.nominalDstRateHz = 48000.0;
+    cfg.channels = kChannels;
+    cfg.targetFillFrames = kTargetFill;
+    cfg.maxTrimRatio = 0.01;
+    expect(asrc.init(cfg), "low-lat 1024 asrc init");
+
+    std::vector<float> inBurst(512 * kChannels, 0.0f);
+    std::vector<float> outBurst(kOutBurstFrames * kChannels, 0.0f);
+    std::vector<float> tailOut;
+    tailOut.reserve(8192 * kChannels);
+
+    double srcFrac = 0.0;
+    uint64_t srcIdx = 0;
+    double sumFill = 0.0;
+    size_t steadyCount = 0;
+
+    for (size_t tick = 0; tick < kTotalTicks; ++tick) {
+        srcFrac += kActualSrcRate * kTickSec;
+        const size_t nIn = static_cast<size_t>(srcFrac);
+        srcFrac -= static_cast<double>(nIn);
+        for (size_t i = 0; i < nIn; ++i) {
+            const double t = static_cast<double>(srcIdx++) / kActualSrcRate;
+            const float v = static_cast<float>(0.8 * std::sin(2.0 * kPi * kToneFreqHz * t));
+            inBurst[i * 2] = v;
+            inBurst[i * 2 + 1] = v;
+        }
+        ring.writeFrames(inBurst.data(), nIn);
+        const double preFill = static_cast<double>(ring.availableFrames());
+        asrc.processFromRing(ring, outBurst.data(), kOutBurstFrames, 1.0f);
+        const double postFill = static_cast<double>(ring.availableFrames());
+        if (tick >= kTotalTicks - 2500u) {
+            sumFill += 0.5 * (preFill + postFill);
+            ++steadyCount;
+        }
+        if (tick >= kTotalTicks - 50u) {
+            tailOut.insert(tailOut.end(), outBurst.begin(), outBurst.end());
+        }
+    }
+
+    const double meanFill = sumFill / static_cast<double>(steadyCount);
+    const SpectralMetrics spec = analyzeSineSpectrum(tailOut, kChannels, 0, 1024, 4096, kActualDstRate, kToneFreqHz);
+    std::cout << "[ASRC low-lat 1024-ring 60s] meanFill=" << meanFill
+              << " SINAD=" << spec.sinadDb << "dB overruns=" << ring.overrunEvents()
+              << " underruns=" << asrc.underrunCount() << "\n";
+    expect(ring.overrunEvents() == 0, "low-lat 1024 ring: 0 overruns");
+    expect(asrc.underrunCount() == 0, "low-lat 1024 ring: 0 underruns");
+    expect(std::fabs(meanFill - static_cast<double>(kTargetFill)) < 40.0, "low-lat 1024 ring: locked near 512");
+    expect(spec.sinadDb > 75.0, "low-lat 1024 ring: SINAD > 75 dB");
 }
 
 } // namespace
@@ -485,6 +561,7 @@ void testUac2MixerMathAndRangeParsing() {
 int main() {
     testAsrc60sTonexTo48k();
     testAsrc60sTonexTo44103();
+    testAsrc60sLowLatency1024Ring();
     testAsrcDownsample48kTo44100();
     testAsrcBoundsNanAndUnderrunRecovery();
     testUac2MixerMathAndRangeParsing();
