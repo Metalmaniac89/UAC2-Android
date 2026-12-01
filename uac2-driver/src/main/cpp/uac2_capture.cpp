@@ -1073,6 +1073,12 @@ void Uac2CaptureSession::stop() {
 }
 
 void Uac2CaptureSession::teardownUsbResourcesLocked() {
+    const bool hadResources =
+        !urbs_.empty() || wrapped_.handle() != nullptr || ctx_.get() != nullptr;
+    if (!hadResources) {
+        return;
+    }
+
     // Free all cleanly retired transfers before closing the handle.
     // Keep any timed-out in-flight transfers and their backing buffers alive until
     // libusb_close() removes them from ctx->flying_transfers.
@@ -1108,20 +1114,24 @@ void Uac2CaptureSession::teardownUsbResourcesLocked() {
         }
 
         if (!isDisconnected) {
-            if (asDetached_) {
-                const int arc = libusb_attach_kernel_driver(handle, asInInterface_);
-                if (arc != LIBUSB_SUCCESS) {
-                    UAC2_LOGW("Best-effort re-attach AS IN iface %u returned %s",
-                              static_cast<unsigned>(asInInterface_),
-                              libusb_error_name(arc));
-                }
-            }
+            // Re-attach AC interface first: Linux snd-usb-audio binds via the Audio Control
+            // interface and automatically claims its sibling Audio Streaming interfaces.
             if (acDetached_) {
                 const int arc = libusb_attach_kernel_driver(handle, acInterface_);
                 if (arc != LIBUSB_SUCCESS) {
                     UAC2_LOGW("Best-effort re-attach AC iface %u returned %s",
                               static_cast<unsigned>(acInterface_),
                               libusb_error_name(arc));
+                }
+            }
+            if (asDetached_ && asInInterface_ != acInterface_) {
+                if (libusb_kernel_driver_active(handle, asInInterface_) == 0) {
+                    const int arc = libusb_attach_kernel_driver(handle, asInInterface_);
+                    if (arc != LIBUSB_SUCCESS && arc != LIBUSB_ERROR_BUSY) {
+                        UAC2_LOGW("Best-effort re-attach AS IN iface %u returned %s",
+                                  static_cast<unsigned>(asInInterface_),
+                                  libusb_error_name(arc));
+                    }
                 }
             }
         }
