@@ -1,7 +1,11 @@
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
+    `maven-publish`
 }
+
+group = "com.tonex.uac2"
+version = "0.4.0"
 
 android {
     namespace = "com.tonex.uac2"
@@ -33,6 +37,12 @@ android {
         }
     }
 
+    publishing {
+        singleVariant("release") {
+            withSourcesJar()
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -53,8 +63,43 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.annotation)
-    implementation(libs.kotlinx.coroutines.android)
+    api(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            register<MavenPublication>("release") {
+                from(components["release"])
+                groupId = project.group.toString()
+                artifactId = "uac2-driver"
+                version = project.version.toString()
+
+                pom {
+                    name.set("TONEX UAC2 Android Driver")
+                    description.set(
+                        "Unrooted Android userspace USB Audio Class 2.0 full-duplex host driver and SDK for IK Multimedia TONEX Plug."
+                    )
+                    url.set("https://github.com/Metalmaniac89/ToneX-UAC2-Android")
+                }
+            }
+        }
+        repositories {
+            maven {
+                name = "GitHubPackages"
+                url = uri("https://maven.pkg.github.com/Metalmaniac89/ToneX-UAC2-Android")
+                credentials {
+                    username = providers.gradleProperty("gpr.user")
+                        .orElse(providers.environmentVariable("GITHUB_ACTOR"))
+                        .orNull
+                    password = providers.gradleProperty("gpr.key")
+                        .orElse(providers.environmentVariable("GITHUB_TOKEN"))
+                        .orNull
+                }
+            }
+        }
+    }
 }
