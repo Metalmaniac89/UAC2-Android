@@ -38,6 +38,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
@@ -162,11 +163,21 @@ class TonexUac2Client(
     private val chunkListeners = CopyOnWriteArrayList<AudioChunkListener>()
 
     @Volatile
+    var maxLivePollGapMs: Long = 0L
+        private set
+
+    @Volatile
+    var livePollGapsOver20ms: Long = 0L
+        private set
+
+    @Volatile
     private var activeSession: Uac2CaptureSession? = null
     @Volatile
     private var activeDeviceId: Int = -1
     private var consumerJob: Job? = null
+    private val captureThreadRef = AtomicReference<Thread?>(null)
     private val playbackJobRef = AtomicReference<Job?>(null)
+    private val playbackThreadRef = AtomicReference<Thread?>(null)
     @Volatile
     private var foregroundServiceEnabled: Boolean = false
     @Volatile
@@ -341,9 +352,31 @@ class TonexUac2Client(
             )
         }
 
-        consumerJob = scope.launch(Dispatchers.IO) {
-            runConsumerLoop(session)
+        val captureDispatcher = Executors.newSingleThreadExecutor { runnable ->
+            Thread(
+                {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+                    runnable.run()
+                },
+                "TonexUac2CaptureLoop",
+            ).apply {
+                isDaemon = true
+            }
+        }.asCoroutineDispatcher()
+
+        val launchedConsumer = try {
+            scope.launch(captureDispatcher, start = CoroutineStart.LAZY) {
+                runConsumerLoop(session)
+            }
+        } catch (t: Throwable) {
+            runCatching { captureDispatcher.close() }
+            throw t
         }
+        launchedConsumer.invokeOnCompletion {
+            runCatching { captureDispatcher.close() }
+        }
+        consumerJob = launchedConsumer
+        launchedConsumer.start()
 
         Result.success(session.streamInfo)
     }
@@ -392,6 +425,7 @@ class TonexUac2Client(
         val cJob = consumerJob
         consumerJob = null
         cJob?.cancel()
+        LockSupport.unpark(captureThreadRef.get())
         if (cJob != null) {
             withContext(NonCancellable) {
                 runCatching { cJob.join() }
@@ -425,6 +459,8 @@ class TonexUac2Client(
             Uac2AudioForegroundService.stop(appContext)
         }
 
+        maxLivePollGapMs = 0L
+        livePollGapsOver20ms = 0L
         _hardwareMixer.value = null
         _telemetry.value = Uac2CaptureStats.EMPTY
         _audioLevels.value = StereoAudioLevels.SILENT
@@ -715,6 +751,7 @@ class TonexUac2Client(
         val job = playbackJobRef.getAndSet(null)
         if (job != null) {
             job.cancel()
+            LockSupport.unpark(playbackThreadRef.get())
             withContext(NonCancellable) {
                 runCatching { job.join() }
             }
@@ -805,7 +842,9 @@ class TonexUac2Client(
         monitorThruEnabled.set(false)
         _monitorThruActive.value = false
         playbackJobRef.getAndSet(null)?.cancel()
+        LockSupport.unpark(playbackThreadRef.get())
         consumerJob?.cancel()
+        LockSupport.unpark(captureThreadRef.get())
         val session = activeSession
         activeSession = null
         activeDeviceId = -1
@@ -903,7 +942,12 @@ class TonexUac2Client(
             restoreForegroundBaseStatus()
         }
 
+        val myJob = currentCoroutineContext()[Job]
+        val loopThread = Thread.currentThread()
+        captureThreadRef.set(loopThread)
         var lastTelemetryMeterNs = SystemClock.elapsedRealtimeNanos()
+        var wasLive = false
+        var lastLivePollNs = 0L
         meterAcc.reset()
         try {
             while (currentCoroutineContext().isActive && session.isOpen) {
@@ -1054,11 +1098,27 @@ class TonexUac2Client(
                 }
 
                 // Decouple telemetry, recording elapsed progress, and RMS/peak-hold metering
-                // (~20 ms wall-clock cadence) from the 6 ms live-listener capture poll so bass
+                // (~20 ms wall-clock cadence) from the 8 ms live-listener capture poll so bass
                 // RMS windows, peak decay, and recording status updates stay consistent.
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 val hasLiveListeners =
                     chunkListeners.isNotEmpty() || _capturedAudio.subscriptionCount.value > 0
+                if (hasLiveListeners) {
+                    if (!wasLive) {
+                        maxLivePollGapMs = 0L
+                        livePollGapsOver20ms = 0L
+                        lastLivePollNs = nowNs
+                    } else if (lastLivePollNs > 0L && nowNs > lastLivePollNs) {
+                        val gapMs = (nowNs - lastLivePollNs) / 1_000_000L
+                        if (gapMs > maxLivePollGapMs) maxLivePollGapMs = gapMs
+                        if (gapMs > 20L) livePollGapsOver20ms += 1L
+                        lastLivePollNs = nowNs
+                    }
+                } else {
+                    lastLivePollNs = 0L
+                }
+                wasLive = hasLiveListeners
+
                 if (!hasLiveListeners || nowNs - lastTelemetryMeterNs >= TELEMETRY_METER_INTERVAL_NS) {
                     lastTelemetryMeterNs = nowNs
                     val activeWriter = wavWriter
@@ -1094,9 +1154,14 @@ class TonexUac2Client(
                     _audioLevels.value = rawLevels.copy(leftPeakDb = peakHoldL, rightPeakDb = peakHoldR)
                 }
 
-                delay(if (hasLiveListeners) LIVE_LISTENER_POLL_INTERVAL_MS else POLL_INTERVAL_MS)
+                parkAudioThreadMs(
+                    delayMs = if (hasLiveListeners) LIVE_LISTENER_POLL_INTERVAL_MS else POLL_INTERVAL_MS,
+                    job = myJob,
+                    session = session,
+                )
             }
         } finally {
+            captureThreadRef.compareAndSet(loopThread, null)
             val dangling = wavWriter
             wavWriter = null
             if (dangling != null) {
@@ -1119,6 +1184,12 @@ class TonexUac2Client(
         val chunkFrames = tuning.chunkFrames.coerceIn(64, 4096)
         val targetCushion = tuning.targetCushionFrames.coerceIn(chunkFrames, 16384)
         val feedPollMs = tuning.feedPollMs.coerceIn(1L, 50L)
+        val useDirectPark = tuning.elevateAudioThreadPriority
+        val myJob = currentCoroutineContext()[Job]
+        val loopThread = Thread.currentThread()
+        if (useDirectPark) {
+            playbackThreadRef.set(loopThread)
+        }
         val buf = FloatArray(chunkFrames * channels)
         val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
         var finishedCleanly = false
@@ -1130,7 +1201,11 @@ class TonexUac2Client(
 
                 val queued = stats?.playbackRingAvailable ?: 0
                 if (queued >= targetCushion) {
-                    delay(feedPollMs)
+                    if (useDirectPark) {
+                        parkAudioThreadMs(feedPollMs, myJob, session)
+                    } else {
+                        delay(feedPollMs)
+                    }
                     continue
                 }
 
@@ -1144,7 +1219,7 @@ class TonexUac2Client(
                     break
                 }
 
-                if (!pushAllFrames(session, buf, got)) break
+                if (!pushAllFrames(session, buf, got, useDirectPark = useDirectPark, job = myJob)) break
                 backingMixRing.write(buf, got, channels)
             }
 
@@ -1153,10 +1228,17 @@ class TonexUac2Client(
                 while (currentCoroutineContext().isActive && session.isOpen) {
                     val stats = session.getStats(statsScratch) ?: break
                     if (stats.disconnected || !stats.running || stats.playbackRingAvailable <= 0) break
-                    delay(feedPollMs)
+                    if (useDirectPark) {
+                        parkAudioThreadMs(feedPollMs, myJob, session)
+                    } else {
+                        delay(feedPollMs)
+                    }
                 }
             }
         } finally {
+            if (useDirectPark) {
+                playbackThreadRef.compareAndSet(loopThread, null)
+            }
             backingMixRing.clear()
         }
     }
@@ -1208,6 +1290,8 @@ class TonexUac2Client(
         session: Uac2CaptureSession,
         buffer: FloatArray,
         frameCount: Int,
+        useDirectPark: Boolean = false,
+        job: Job? = null,
     ): Boolean {
         val channels = session.playbackChannels
         if (!session.isPlaybackEnabled || channels <= 0) return false
@@ -1220,7 +1304,11 @@ class TonexUac2Client(
             )
             if (wrote < 0) return false
             if (wrote == 0) {
-                delay(4L)
+                if (useDirectPark) {
+                    parkAudioThreadMs(4L, job, session)
+                } else {
+                    delay(4L)
+                }
                 continue
             }
             sent += wrote
@@ -1228,10 +1316,25 @@ class TonexUac2Client(
         return sent == frameCount
     }
 
+    private fun parkAudioThreadMs(
+        delayMs: Long,
+        job: Job?,
+        session: Uac2CaptureSession,
+    ) {
+        if (delayMs <= 0L) return
+        val deadlineNs = System.nanoTime() + delayMs * 1_000_000L
+        while (job?.isActive != false && session.isOpen) {
+            if (Thread.interrupted()) break
+            val remNs = deadlineNs - System.nanoTime()
+            if (remNs <= 0L) break
+            LockSupport.parkNanos(remNs)
+        }
+    }
+
     companion object {
         private const val TAG = "TonexUac2Client"
         private const val POLL_INTERVAL_MS = 18L
-        private const val LIVE_LISTENER_POLL_INTERVAL_MS = 6L
+        private const val LIVE_LISTENER_POLL_INTERVAL_MS = 8L
         private const val TELEMETRY_METER_INTERVAL_NS = 20_000_000L
         private const val PEAK_DECAY_DB_PER_TICK = 0.8f
         private const val MONITOR_THRU_GAIN = 0.5f
