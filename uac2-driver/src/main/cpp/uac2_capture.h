@@ -29,6 +29,7 @@ struct Uac2CaptureConfig {
     uint32_t ringCapacityFrames = 16384;          // ~371 ms @ 44.1 kHz (rounded up to power-of-two)
     bool enablePlayback = true;                   // enable full-duplex ISO OUT + Feedback when available
     uint32_t playbackRingCapacityFrames = 16384;  // ~371 ms @ 44.1 kHz (rounded up to power-of-two)
+    uint32_t playbackNumUrbs = 0;                 // 0 = match numUrbs; clamped to [4, 32]
 };
 
 struct Uac2CaptureStreamInfo {
@@ -67,6 +68,7 @@ struct Uac2CaptureStreamInfo {
     uint8_t feedbackEndpointAddress = 0;
     uint16_t feedbackPacketSizeBytes = 0;
     uint8_t feedbackInterval = 0;
+    uint32_t playbackNumUrbs = 0;
 };
 
 struct Uac2CaptureStats {

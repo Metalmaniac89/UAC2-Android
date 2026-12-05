@@ -143,7 +143,8 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeStartCapture(
     jint packetsPerUrb,
     jint ringCapacityFrames,
     jboolean enablePlayback,
-    jint playbackRingCapacityFrames) {
+    jint playbackRingCapacityFrames,
+    jint playbackNumUrbs) {
     try {
         const std::vector<uint8_t> fallbackBytes = copyByteArray(env, rawDescriptors);
 
@@ -160,6 +161,9 @@ Java_com_tonex_uac2_NativeUac2Bridge_nativeStartCapture(
         cfg.playbackRingCapacityFrames = playbackRingCapacityFrames > 0
             ? static_cast<uint32_t>(playbackRingCapacityFrames)
             : 16384u;
+        cfg.playbackNumUrbs = playbackNumUrbs > 0
+            ? static_cast<uint32_t>(playbackNumUrbs)
+            : 0u;
 
         auto session = std::make_shared<tonex::uac2::Uac2CaptureSession>();
         const tonex::uac2::Uac2CaptureStreamInfo info = session->start(

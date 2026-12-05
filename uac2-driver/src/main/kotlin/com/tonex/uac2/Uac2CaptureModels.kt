@@ -18,6 +18,8 @@ data class Uac2CaptureConfig(
     val enablePlayback: Boolean = true,
     /** Playback SPSC float32 ring buffer capacity in frames (rounded natively to power of two; 16384 ≈ 371 ms @ 44.1 kHz). */
     val playbackRingCapacityFrames: Int = 16384,
+    /** Number of concurrent in-flight libusb ISO OUT playback transfers (0 = match [numUrbs], clamped natively to 4..32). */
+    val playbackNumUrbs: Int = 0,
 )
 
 /**
@@ -57,6 +59,7 @@ data class Uac2CaptureStartResult(
     val feedbackEndpointAddress: String = "0x00",
     val feedbackPacketSizeBytes: Int = 0,
     val feedbackInterval: Int = 0,
+    val playbackNumUrbs: Int = 0,
 ) {
     fun formatSummary(): String = buildString {
         append("$sampleRateHz Hz • ${channels}ch • $pcmFormat (${bitResolution}-in-${subslotSize * 8}) • ")
@@ -68,7 +71,11 @@ data class Uac2CaptureStartResult(
             }
             append(")")
         }
-        append(" • ${numUrbs}×${packetsPerUrb} URBs")
+        if (playbackEnabled && playbackNumUrbs > 0 && playbackNumUrbs != numUrbs) {
+            append(" • IN ${numUrbs}×${packetsPerUrb} / OUT ${playbackNumUrbs}×${packetsPerUrb} URBs")
+        } else {
+            append(" • ${numUrbs}×${packetsPerUrb} URBs")
+        }
     }
 
     companion object {
@@ -108,6 +115,7 @@ data class Uac2CaptureStartResult(
                 feedbackEndpointAddress = root.optString("feedbackEndpointAddress", "0x00"),
                 feedbackPacketSizeBytes = root.optInt("feedbackPacketSizeBytes", 0),
                 feedbackInterval = root.optInt("feedbackInterval", 0),
+                playbackNumUrbs = root.optInt("playbackNumUrbs", 0),
             )
         }
     }

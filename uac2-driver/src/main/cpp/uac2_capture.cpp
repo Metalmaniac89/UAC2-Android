@@ -1082,9 +1082,12 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
             maxOutFramesPerPacket);
 
         playbackPacketsPerUrb_ = packetsPerUrb_;
+        const uint32_t playbackNumUrbs = config.playbackNumUrbs == 0
+            ? numUrbs
+            : std::clamp<uint32_t>(config.playbackNumUrbs, 4u, 32u);
         const size_t outUrbBufBytes =
             static_cast<size_t>(playbackPacketSizeBytes_) * static_cast<size_t>(playbackPacketsPerUrb_);
-        outUrbs_.resize(numUrbs);
+        outUrbs_.resize(playbackNumUrbs);
         for (auto& slot : outUrbs_) {
             slot.session = this;
             slot.inFlight = false;
@@ -1226,6 +1229,7 @@ Uac2CaptureStreamInfo Uac2CaptureSession::start(
         info.feedbackEndpointAddress = feedbackEndpointAddress_;
         info.feedbackPacketSizeBytes = feedbackPacketSizeBytes_;
         info.feedbackInterval = feedbackInterval_;
+        info.playbackNumUrbs = static_cast<uint32_t>(outUrbs_.size());
     } else {
         std::lock_guard<std::mutex> clock(controlMutex_);
         mixerInfo_.playback = {};
@@ -2654,7 +2658,8 @@ std::string toCaptureStartJson(const Uac2CaptureStreamInfo& info, int64_t sessio
        << "\"hasFeedbackEndpoint\":" << (info.hasFeedbackEndpoint ? "true" : "false") << ","
        << "\"feedbackEndpointAddress\":\"" << fbEpBuf << "\","
        << "\"feedbackPacketSizeBytes\":" << info.feedbackPacketSizeBytes << ","
-       << "\"feedbackInterval\":" << static_cast<unsigned>(info.feedbackInterval)
+       << "\"feedbackInterval\":" << static_cast<unsigned>(info.feedbackInterval) << ","
+       << "\"playbackNumUrbs\":" << info.playbackNumUrbs
        << "}";
     return os.str();
 }

@@ -2,6 +2,7 @@ package com.tonex.uac2
 
 import android.content.Context
 import android.hardware.usb.UsbDevice
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -12,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.currentCoroutineContext
@@ -32,6 +34,7 @@ import java.io.Closeable
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -77,6 +80,32 @@ class TonexUac2Client(
         val isTone: Boolean = false,
         val kind: PlaybackKind = PlaybackKind.NONE,
     )
+
+    /**
+     * Feeder pacing and thread-priority tuning for [playBackingTrackSource].
+     *
+     * File-backed backing tracks default to [FILE_DEFAULT] (4096-frame cushion, 512-frame reads,
+     * 8 ms poll), while low-latency live PCM streams (metronome clicks, take review) use
+     * [LIVE_STREAM] (768-frame cushion, 256-frame reads, 4 ms poll, dedicated `THREAD_PRIORITY_AUDIO`
+     * feeder thread).
+     */
+    data class PlaybackTuning(
+        val targetCushionFrames: Int = PLAYBACK_TARGET_CUSHION_FRAMES,
+        val chunkFrames: Int = PLAYBACK_CHUNK_FRAMES,
+        val feedPollMs: Long = PLAYBACK_FEED_POLL_MS,
+        val elevateAudioThreadPriority: Boolean = false,
+    ) {
+        companion object {
+            val FILE_DEFAULT = PlaybackTuning()
+
+            val LIVE_STREAM = PlaybackTuning(
+                targetCushionFrames = 768,
+                chunkFrames = 256,
+                feedPollMs = 4L,
+                elevateAudioThreadPriority = true,
+            )
+        }
+    }
 
     private data class PendingRecordRequest(
         val file: File,
@@ -560,6 +589,7 @@ class TonexUac2Client(
         source: BackingTrackSource,
         loop: Boolean = false,
         kind: PlaybackKind = PlaybackKind.BACKING_TRACK,
+        tuning: PlaybackTuning = PlaybackTuning.FILE_DEFAULT,
     ): Result<Unit> = playbackMutex.withLock {
         val session = activeSession?.takeIf { it.isOpen && it.isPlaybackEnabled }
         if (session == null) {
@@ -582,24 +612,57 @@ class TonexUac2Client(
             kind = kind,
         )
 
-        val launched = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            val myJob = currentCoroutineContext()[Job]
-            try {
-                streamBackingSourceToUsb(session, source)
-            } catch (_: CancellationException) {
-                // Normal stop
-            } catch (t: Throwable) {
-                Log.e(TAG, "Backing track playback error for ${source.displayName}", t)
-            } finally {
-                runCatching { source.close() }
-                session.finishPlayback()
-                if (myJob != null && playbackJobRef.compareAndSet(myJob, null)) {
-                    _playbackStatus.value = PlaybackStatus()
+        val dedicatedDispatcher = if (tuning.elevateAudioThreadPriority) {
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(
+                    {
+                        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+                        runnable.run()
+                    },
+                    "TonexUac2PlaybackFeed",
+                ).apply {
+                    isDaemon = true
+                }
+            }.asCoroutineDispatcher()
+        } else {
+            null
+        }
+        val playbackDispatcher = dedicatedDispatcher ?: Dispatchers.IO
+
+        val launched = try {
+            scope.launch(playbackDispatcher, start = CoroutineStart.LAZY) {
+                val myJob = currentCoroutineContext()[Job]
+                try {
+                    streamBackingSourceToUsb(session, source, tuning)
+                } catch (_: CancellationException) {
+                    // Normal stop
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Backing track playback error for ${source.displayName}", t)
+                } finally {
+                    runCatching { source.close() }
+                    session.finishPlayback()
+                    if (myJob != null && playbackJobRef.compareAndSet(myJob, null)) {
+                        _playbackStatus.value = PlaybackStatus()
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            runCatching { dedicatedDispatcher?.close() }
+            runCatching { source.close() }
+            _playbackStatus.value = PlaybackStatus()
+            throw t
         }
         playbackJobRef.set(launched)
-        launched.start()
+        launched.invokeOnCompletion {
+            runCatching { source.close() }
+            if (playbackJobRef.compareAndSet(launched, null)) {
+                _playbackStatus.value = PlaybackStatus()
+            }
+            runCatching { dedicatedDispatcher?.close() }
+        }
+        if (!launched.start() && launched.isCompleted) {
+            return@withLock Result.failure(CancellationException("Playback scope is cancelled"))
+        }
         Result.success(Unit)
     }
 
@@ -840,6 +903,8 @@ class TonexUac2Client(
             restoreForegroundBaseStatus()
         }
 
+        var lastTelemetryMeterNs = SystemClock.elapsedRealtimeNanos()
+        meterAcc.reset()
         try {
             while (currentCoroutineContext().isActive && session.isOpen) {
                 if (!monitorThruEnabled.get()) {
@@ -874,7 +939,6 @@ class TonexUac2Client(
                     }
                 }
 
-                meterAcc.reset()
                 for (batch in 0 until 4) {
                     val got = session.readSamples(sampleBuf, pollMaxFrames)
                     if (got <= 0) break
@@ -981,45 +1045,56 @@ class TonexUac2Client(
                     if (got < pollMaxFrames) break
                 }
 
-                // Handle manual stop during silence
+                // Handle manual stop during silence (checked on every poll tick for snappy stop)
                 val currentWriter = wavWriter
                 if (currentWriter != null && !recordingRequested.get()) {
                     wavWriter = null
                     wasMixingBacking = false
                     finalizeWriter(currentWriter, activeWavFormat, autoCompleted = false)
-                } else if (currentWriter != null) {
-                    val elapsed = currentWriter.framesWritten.toDouble() / sampleRateHz.toDouble()
-                    _recordingStatus.value = _recordingStatus.value.copy(
-                        active = true,
-                        elapsedSeconds = elapsed,
-                    )
                 }
 
-                val stats = session.getStats(statsScratch)
+                // Decouple telemetry, recording elapsed progress, and RMS/peak-hold metering
+                // (~20 ms wall-clock cadence) from the 6 ms live-listener capture poll so bass
+                // RMS windows, peak decay, and recording status updates stay consistent.
                 val nowNs = SystemClock.elapsedRealtimeNanos()
-                if (stats != null) {
-                    _telemetry.value = stats
-                    val dtNs = nowNs - rateWindowStartNs
-                    if (dtNs >= 500_000_000L) {
-                        val df = stats.totalFramesCaptured - rateWindowStartFrames
-                        _measuredFramesPerSec.value = df.toDouble() / (dtNs.toDouble() / 1_000_000_000.0)
-                        rateWindowStartNs = nowNs
-                        rateWindowStartFrames = stats.totalFramesCaptured
+                val hasLiveListeners =
+                    chunkListeners.isNotEmpty() || _capturedAudio.subscriptionCount.value > 0
+                if (!hasLiveListeners || nowNs - lastTelemetryMeterNs >= TELEMETRY_METER_INTERVAL_NS) {
+                    lastTelemetryMeterNs = nowNs
+                    val activeWriter = wavWriter
+                    if (activeWriter != null) {
+                        val elapsed = activeWriter.framesWritten.toDouble() / sampleRateHz.toDouble()
+                        _recordingStatus.value = _recordingStatus.value.copy(
+                            active = true,
+                            elapsedSeconds = elapsed,
+                        )
                     }
-                    if (stats.disconnected || !stats.running) {
-                        disconnected = true
-                        break
+                    val stats = session.getStats(statsScratch)
+                    if (stats != null) {
+                        _telemetry.value = stats
+                        val dtNs = nowNs - rateWindowStartNs
+                        if (dtNs >= 500_000_000L) {
+                            val df = stats.totalFramesCaptured - rateWindowStartFrames
+                            _measuredFramesPerSec.value = df.toDouble() / (dtNs.toDouble() / 1_000_000_000.0)
+                            rateWindowStartNs = nowNs
+                            rateWindowStartFrames = stats.totalFramesCaptured
+                        }
+                        if (stats.disconnected || !stats.running) {
+                            disconnected = true
+                            break
+                        }
                     }
+
+                    val rawLevels = meterAcc.snapshot()
+                    meterAcc.reset()
+                    peakHoldL = max(rawLevels.leftPeakDb, peakHoldL - PEAK_DECAY_DB_PER_TICK)
+                        .coerceAtLeast(StereoAudioLevels.MIN_DB)
+                    peakHoldR = max(rawLevels.rightPeakDb, peakHoldR - PEAK_DECAY_DB_PER_TICK)
+                        .coerceAtLeast(StereoAudioLevels.MIN_DB)
+                    _audioLevels.value = rawLevels.copy(leftPeakDb = peakHoldL, rightPeakDb = peakHoldR)
                 }
 
-                val rawLevels = meterAcc.snapshot()
-                peakHoldL = max(rawLevels.leftPeakDb, peakHoldL - PEAK_DECAY_DB_PER_TICK)
-                    .coerceAtLeast(StereoAudioLevels.MIN_DB)
-                peakHoldR = max(rawLevels.rightPeakDb, peakHoldR - PEAK_DECAY_DB_PER_TICK)
-                    .coerceAtLeast(StereoAudioLevels.MIN_DB)
-                _audioLevels.value = rawLevels.copy(leftPeakDb = peakHoldL, rightPeakDb = peakHoldR)
-
-                delay(POLL_INTERVAL_MS)
+                delay(if (hasLiveListeners) LIVE_LISTENER_POLL_INTERVAL_MS else POLL_INTERVAL_MS)
             }
         } finally {
             val dangling = wavWriter
@@ -1038,9 +1113,13 @@ class TonexUac2Client(
     private suspend fun streamBackingSourceToUsb(
         session: Uac2CaptureSession,
         source: BackingTrackSource,
+        tuning: PlaybackTuning = PlaybackTuning.FILE_DEFAULT,
     ) {
         val channels = max(1, session.playbackChannels)
-        val buf = FloatArray(PLAYBACK_CHUNK_FRAMES * channels)
+        val chunkFrames = tuning.chunkFrames.coerceIn(64, 4096)
+        val targetCushion = tuning.targetCushionFrames.coerceIn(chunkFrames, 16384)
+        val feedPollMs = tuning.feedPollMs.coerceIn(1L, 50L)
+        val buf = FloatArray(chunkFrames * channels)
         val statsScratch = LongArray(Uac2CaptureStats.STATS_ARRAY_SIZE)
         var finishedCleanly = false
 
@@ -1050,12 +1129,12 @@ class TonexUac2Client(
                 if (stats != null && (stats.disconnected || !stats.running)) break
 
                 val queued = stats?.playbackRingAvailable ?: 0
-                if (queued >= PLAYBACK_TARGET_CUSHION_FRAMES) {
-                    delay(PLAYBACK_FEED_POLL_MS)
+                if (queued >= targetCushion) {
+                    delay(feedPollMs)
                     continue
                 }
 
-                val got = source.readFrames(buf, PLAYBACK_CHUNK_FRAMES)
+                val got = source.readFrames(buf, chunkFrames)
                 if (got <= 0) {
                     if (loopPlaybackFlag.get()) {
                         source.rewind()
@@ -1074,7 +1153,7 @@ class TonexUac2Client(
                 while (currentCoroutineContext().isActive && session.isOpen) {
                     val stats = session.getStats(statsScratch) ?: break
                     if (stats.disconnected || !stats.running || stats.playbackRingAvailable <= 0) break
-                    delay(PLAYBACK_FEED_POLL_MS)
+                    delay(feedPollMs)
                 }
             }
         } finally {
@@ -1152,6 +1231,8 @@ class TonexUac2Client(
     companion object {
         private const val TAG = "TonexUac2Client"
         private const val POLL_INTERVAL_MS = 18L
+        private const val LIVE_LISTENER_POLL_INTERVAL_MS = 6L
+        private const val TELEMETRY_METER_INTERVAL_NS = 20_000_000L
         private const val PEAK_DECAY_DB_PER_TICK = 0.8f
         private const val MONITOR_THRU_GAIN = 0.5f
         private const val MONITOR_THRU_PREFILL_FRAMES = 1536

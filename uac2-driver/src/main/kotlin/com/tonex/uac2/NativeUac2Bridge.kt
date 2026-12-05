@@ -48,6 +48,7 @@ object NativeUac2Bridge {
             ringCapacityFrames = config.ringCapacityFrames,
             enablePlayback = config.enablePlayback,
             playbackRingCapacityFrames = config.playbackRingCapacityFrames,
+            playbackNumUrbs = config.playbackNumUrbs,
         )
         return Uac2CaptureStartResult.fromJson(json)
     }
@@ -137,6 +138,7 @@ object NativeUac2Bridge {
         ringCapacityFrames: Int,
         enablePlayback: Boolean,
         playbackRingCapacityFrames: Int,
+        playbackNumUrbs: Int,
     ): String
 
     @JvmStatic
