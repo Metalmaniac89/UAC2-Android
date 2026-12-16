@@ -1,0 +1,31 @@
+UAC2-Android
+Copyright 2026 Metalmaniac89
+
+This project's original source code is licensed under the Apache License,
+Version 2.0 (see the LICENSE file in the repository root).
+
+Third-Party Components
+----------------------
+
+1. libusb v1.0.30
+   Location: uac2-driver/src/main/cpp/third_party/libusb/
+   Homepage: https://libusb.info/
+   License:  GNU Lesser General Public License, Version 2.1 (LGPL-2.1)
+   Text:     uac2-driver/src/main/cpp/third_party/libusb/COPYING
+
+   libusb is compiled and packaged as a separate shared library (libusb1.0.so)
+   dynamically linked by the native UAC2 driver library (libuac2_driver.so) in
+   accordance with LGPL-2.1 Section 6(b). Applications distributing this library
+   must preserve the libusb LGPL-2.1 notice and comply with LGPL-2.1 requirements
+   for the shared libusb library.
+
+Trademarks & Non-Affiliation
+----------------------------
+
+This is an independent, clean-room open-source USB Audio Class 2.0 (UAC2)
+driver implementation. It is not affiliated with, endorsed by, or sponsored by
+IK Multimedia Production srl, inMusic Brands (HeadRush), Samsung Electronics,
+Qualcomm, MediaTek, or Google. All product names, logos, and brands (including
+TONEX, TONEX Plug, HeadRush, Flex Prime, Galaxy, Snapdragon, Dimensity, and
+Android) are the property of their respective owners and are used solely for
+identification and hardware compatibility documentation.

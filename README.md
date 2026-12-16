@@ -1,8 +1,16 @@
-# ToneX-UAC2-Android
+# UAC2-Android
 
-Clean-room, unrooted Android userspace **USB Audio Class 2.0 (UAC2)** full-duplex Host audio driver, built in **C++17 + vendored `libusb` v1.0.30** via Android NDK/CMake.
+Clean-room, unrooted Android userspace **USB Audio Class 2.0 (UAC2)** full-duplex Host audio driver & Kotlin/C++ SDK, built in **C++17 + vendored `libusb` v1.0.30** via Android NDK/CMake.
 
-Primary target: **IK Multimedia TONEX Plug (`1963:00d5`, `bcdDevice=0x0104`)** on Android USB Host devices — hardware-verified across **two SoC families**:
+Designed for real-time instrument, recording, and full-duplex audio workflows on Android USB Host devices—bypassing OEM/SoC USB Audio HAL issues (such as Qualcomm AudioReach/ADSP 44.1 kHz stalls and forced 48 kHz resampling) with generic UAC2 descriptor discovery.
+
+### Verified Hardware
+
+**USB Audio Class 2.0 (UAC2) Interfaces:**
+- **IK Multimedia TONEX Plug (`1963:00d5`, `bcdDevice=0x0104`)** — Primary development target, full-duplex hardware-verified across both SoC families below.
+- **HeadRush Flex Prime** — Auto-detected and verified working via generic UAC2 descriptor discovery and streaming.
+
+**Android USB Host Devices (two SoC families):**
 - **Samsung Galaxy S23 Ultra (`SM-S918B`)** — Qualcomm Snapdragon 8 Gen 2 (bypasses Qualcomm AudioReach/PAL/AGM/GSL ADSP 44.1 kHz UAC2 offload stall).
 - **Samsung Galaxy Tab S10+** — MediaTek Dimensity 9300+.
 
@@ -83,7 +91,13 @@ adb logcat -v time Uac2Native:I ToneXUac2Sample:I Uac2UsbManager:I Uac2CaptureSe
 
 ---
 
-## License Notes
+## License & Third-Party Notices
 
-- Project code: clean-room implementation.
-- Vendored `libusb` v1.0.30 (`uac2-driver/src/main/cpp/third_party/libusb/`): GNU Lesser General Public License v2.1 (`COPYING`).
+- **Original project code:** Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+- **Vendored `libusb` v1.0.30** (`uac2-driver/src/main/cpp/third_party/libusb/`): Licensed under the **GNU Lesser General Public License, Version 2.1 (LGPL-2.1)** — see [COPYING](uac2-driver/src/main/cpp/third_party/libusb/COPYING). `libusb` is built and packaged as a separate shared library (`libusb1.0.so`) dynamically linked by the native driver in accordance with LGPL-2.1 §6(b). Applications distributing this library must retain the `libusb` LGPL-2.1 copyright notice and comply with LGPL-2.1 obligations for `libusb1.0.so`.
+
+## Trademarks & Non-Affiliation
+
+This project is an independent, clean-room open-source USB Audio Class 2.0 (UAC2) host driver. It is **not affiliated with, endorsed by, or sponsored by** IK Multimedia Production srl, inMusic Brands (HeadRush), Samsung Electronics, Qualcomm, MediaTek, or Google. All product names, logos, and trademarks (including TONEX, TONEX Plug, HeadRush, Flex Prime, Galaxy, Snapdragon, Dimensity, and Android) belong to their respective owners and are referenced solely for identification and hardware compatibility documentation.
+
+*(Note: The Kotlin/JNI package namespace `com.tonex.uac2` is preserved for backward compatibility with existing downstream integrations.)*

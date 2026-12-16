@@ -20,6 +20,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "ToneX-UAC2-Android"
+rootProject.name = "UAC2-Android"
 include(":uac2-driver")
 include(":sample-app")
